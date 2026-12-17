@@ -1,4 +1,4 @@
-﻿<#
+<#
   ReigN FiveM PC Check
   ---------------------------------------------------------------------------
   Read-only forensic PC check for FiveM servers. Runs locally, sends NOTHING
