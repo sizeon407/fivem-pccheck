@@ -21,7 +21,7 @@
 
   Run (admin):  powershell -NoProfile -ExecutionPolicy Bypass -File .\PCCheck.ps1
   Or via Win+R (Ctrl+Shift+Enter for admin), hosted copy:
-     powershell -NoP -EP Bypass -C "irm https://YOUR-HOST/PCCheck.ps1 | iex"
+     powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://YOUR-HOST/PCCheck.ps1)))"
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +51,17 @@ try {
     $selfText = if ($ScriptPath) { [IO.File]::ReadAllText($ScriptPath) } else { [string]$MyInvocation.MyCommand.Definition }
     if ($selfText) { $ScriptHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($selfText.TrimStart([char]0xFEFF).Replace("`r`n", "`n"))) | ForEach-Object { $_.ToString('X2') }) }
 } catch { }
+
+# Started from memory (irm + scriptblock): there, $script: scope is the GLOBAL scope, so state
+# shared between sections would be lost. Run the identical text from a temp file instead (same
+# fingerprint); the file is deleted afterwards.
+if (-not $ScriptPath -and $selfText) {
+    $tmpRun = Join-Path $env:TEMP ('pcc_run_{0}.ps1' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
+    [IO.File]::WriteAllText($tmpRun, $selfText, (New-Object System.Text.UTF8Encoding $false))
+    try { & $tmpRun @PSBoundParameters }
+    finally { Start-Sleep -Milliseconds 200; Remove-Item -LiteralPath $tmpRun -Force -ErrorAction SilentlyContinue }
+    return
+}
 
 # ============================================================================
 #  CONFIG - signature lists (keep these updated; matches are evidence for the
@@ -2400,7 +2411,7 @@ if ($isAdmin) {
     $lhMissing = @(); if ($null -eq $LongHistory.Amcache) { $lhMissing += 'Amcache' }; if ($null -eq $LongHistory.Srum) { $lhMissing += 'SRUM' }
     Add-Validity 'Istoric lung (Amcache, SRUM)' $(if ($lhOk) { 'ok' } else { 'warn' }) $(if ($lhOk) { "Amcache: $($LongHistory.Amcache) fisiere; SRUM: $($LongHistory.Srum) programe." } else { "Necitit: $($lhMissing -join ', '). Urmele mai vechi de cateva zile pot lipsi." })
 }
-Add-Validity 'Lista de hash-uri de cheat-uri' $(if ($KnownHashes.Count -gt 0) { 'ok' } else { 'warn' }) $(if ($KnownHashes.Count -gt 0) { "$($KnownHashes.Count) hash-uri comparate (fisiere existente + Amcache)." } else { 'Nu a fost data o lista (-HashList): cheat-urile redenumite se prind doar dupa comportament si metadate.' })
+Add-Validity 'Lista de hash-uri de cheat-uri' $(if ($KnownHashes.Count -gt 0) { 'ok' } else { 'warn' }) $(if ($KnownHashes.Count -gt 0) { "$($KnownHashes.Count) hash-uri comparate (fisiere existente + Amcache)." } else { $(if ($HashList) { 'Lista data este goala (0 hash-uri): adaugati cheat-uri confiscate cu Add-CheatHash.ps1.' } else { 'Nu a fost data o lista (-HashList): cheat-urile redenumite se prind doar dupa comportament si metadate.' }) })
 $failedSections = @($SectionLog | Where-Object { -not $_.ok })
 Add-Validity 'Toate modulele de verificare au rulat' $(if ($failedSections.Count -eq 0) { 'ok' } else { 'warn' }) $(if ($failedSections.Count -eq 0) { "$($SectionLog.Count) module rulate." } else { "Esuate: $(($failedSections | ForEach-Object name) -join '; ')" })
 $validityStatus = if (-not $isAdmin) { 'INVALIDA' } elseif (@($validity | Where-Object { $_.status -ne 'ok' }).Count -gt 0) { 'PARTIALA' } else { 'VALIDA' }
