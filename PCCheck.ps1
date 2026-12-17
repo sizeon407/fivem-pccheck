@@ -1,0 +1,2942 @@
+﻿<#
+  ReigN FiveM PC Check
+  ---------------------------------------------------------------------------
+  Read-only forensic PC check for FiveM servers. Runs locally, sends NOTHING
+  over the network, collects no personal files, browser data, screenshots,
+  serials or hardware IDs. User folder names are masked in the report.
+
+  What it looks for:
+    - running cheats / externals / injectors / debuggers / macro tools
+    - "stream-proof" overlays (windows hidden from OBS/Discord capture)
+    - overlay hijacking through legit apps (NVIDIA, Medal, OBS, Discord, Steam...)
+    - unsigned DLLs injected into FiveM or into overlay/recording apps
+    - traces of tools that were executed, unloaded and deleted before the check
+      (BAM, Prefetch, NTFS USN journal, Recycle Bin, event logs, Defender)
+    - anti-forensics: cleared logs, recreated USN journal, cleared Prefetch,
+      disabled Prefetch/SysMain, Defender exclusions, test-signing mode
+    - kernel drivers (vulnerable/cheat drivers), DMA hardware hints
+
+  Output: an HTML report on the Desktop (the only file left behind).
+  After the check the script deletes itself (and the launcher, if used).
+
+  Run (admin):  powershell -NoProfile -ExecutionPolicy Bypass -File .\PCCheck.ps1
+  Or via Win+R (Ctrl+Shift+Enter for admin), hosted copy:
+     powershell -NoP -EP Bypass -C "irm https://YOUR-HOST/PCCheck.ps1 | iex"
+#>
+[CmdletBinding()]
+param(
+    [int]$LookbackDays = 7,
+    [string]$ReportDir = '',
+    [string]$Launcher = '',
+    [switch]$AcceptConsent,
+    [switch]$NoSelfDelete,
+    [switch]$SkipUsn,
+    [switch]$NoOpen,
+    [switch]$NoGameMemory,
+    [switch]$DevNoAdmin,
+    [int[]]$DevHandleTarget = @(),
+    [string]$HashList = '',
+    [string]$DevFiveMApp = ''
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$ScriptVersion = '2.0.0'
+$ScriptPath = $PSCommandPath
+# Fingerprint of the code that actually ran: staff compares it with the official file
+# (Get-FileHash PCCheck.ps1) so a modified copy of the tool is caught.
+$ScriptHash = 'necunoscut'
+try {
+    # Hash of the TEXT (no BOM, LF line endings): same value whether it ran from a file or via irm
+    $selfText = if ($ScriptPath) { [IO.File]::ReadAllText($ScriptPath) } else { [string]$MyInvocation.MyCommand.Definition }
+    if ($selfText) { $ScriptHash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($selfText.TrimStart([char]0xFEFF).Replace("`r`n", "`n"))) | ForEach-Object { $_.ToString('X2') }) }
+} catch { }
+
+# ============================================================================
+#  CONFIG - signature lists (keep these updated; matches are evidence for the
+#  staff member, not an automatic verdict)
+# ============================================================================
+
+# High-confidence cheat / menu names (FiveM + GTA)
+$CheatKeywords = @(
+    'eulen', 'redengine', 'red-engine', 'red_engine', 'skript.gg', 'skriptgg', 'hammafia',
+    'lynxmenu', 'lynx-menu', 'tzproject', 'tz-project', 'desudo', 'absolutemenu',
+    'brutan', 'dopamine-menu', 'ozark', 'cherax', '2take1', 'kiddion', 'yimmenu',
+    'phantom-x', 'fivemcheat', 'fivem-cheat', 'fivem_cheat', 'fivemhack', 'fivem-hack',
+    'aimbot', 'triggerbot', 'wallhack', 'esp-hack', 'hwid-spoof', 'hwidspoof', 'hwid_spoof',
+    'lua-executor', 'luaexecutor', 'lua_executor', 'modmenu', 'mod-menu', 'mod_menu',
+    'cheatloader', 'cheat-loader', 'machomenu', 'macho-menu', 'susano'
+)
+# Tools commonly used to load / hide cheats (medium: legit uses exist)
+$ToolKeywords = @(
+    'cheatengine', 'cheat engine', 'cheat-engine', 'processhacker', 'process hacker',
+    'systeminformer', 'x64dbg', 'x32dbg', 'ollydbg', 'ida64', 'extremeinjector',
+    'extreme injector', 'xenos64', 'xenos.exe', 'kdmapper', 'kdu.exe', 'drvmap',
+    'ghinjector', 'gh injector', 'ksdumper', 'reclass', 'dnspy', 'scylla', 'injector',
+    'spoofer', 'loader.exe', 'executor'
+)
+# Trace cleaners
+$CleanerKeywords = @('ccleaner', 'bleachbit', 'privazer', 'wisecleaner', 'wise disk cleaner',
+    'eraser.exe', 'shellbagsview', 'lastactivityview', 'usbdeview', 'prefetchview',
+    'everything-clean', 'trace cleaner', 'tracecleaner', 'cleanmgr+')
+# Macro tools (no-recoil / rapid-fire scripts)
+$MacroKeywords = @('autohotkey', 'ahk2exe', 'autoit3', 'tinytask', 'pulover', 'macro recorder')
+
+# Known cheat / vulnerable drivers used for kernel cheats
+$DriverHigh = @('iqvw64e.sys', 'dbk64.sys', 'dbk32.sys', 'capcom.sys', 'kdmapper', 'drvmap')
+$DriverMedium = @('gdrv.sys', 'rtcore64.sys', 'mhyprot2.sys', 'mhyprot.sys', 'asrdrv10.sys',
+    'asrdrv101.sys', 'winring0x64.sys', 'eneio64.sys', 'ntiolib_x64.sys', 'atillk64.sys',
+    'physmem.sys', 'amifldrv64.sys', 'bs_def64.sys', 'winio64.sys', 'kprocesshacker.sys',
+    'systeminformer.sys', 'procexp152.sys')
+
+# Signers treated as trusted overlay / recording vendors
+$TrustedSigners = @('Microsoft', 'NVIDIA', 'Advanced Micro Devices', 'AMD ', 'Intel',
+    'Discord', 'Medal', 'Ferox Games', 'Valve', 'Overwolf', 'OBS', 'Open Broadcaster', 'Logitech',
+    'Razer', 'SteelSeries', 'Rockstar', 'Cfx.re', 'CitizenFX', 'Epic Games', 'Google',
+    'Mozilla', 'Spotify', 'Corsair', 'ASUSTeK', 'Elgato', 'Corel', 'Streamlabs',
+    # antivirus / anti-cheat vendors: they legitimately hold handles to every process
+    'AVAST', 'AVG', 'Gen Digital', 'Kaspersky', 'ESET', 'Bitdefender', 'Malwarebytes', 'NortonLifeLock',
+    'Symantec', 'McAfee', 'Sophos', 'Trend Micro', 'Avira', 'F-Secure', 'WithSecure', 'Emsisoft',
+    'G DATA', 'Webroot', 'Panda Security', 'BattlEye', 'Epic Games', 'Riot Games', 'FACEIT', 'Bitsum')
+
+# Processes that legitimately own capture / overlay windows
+$OverlayHosts = @('NVIDIA Overlay', 'NVIDIA Share', 'nvsphelper64', 'NVIDIA app', 'Medal',
+    'MedalEncoder', 'obs64', 'obs32', 'Discord', 'DiscordPTB', 'DiscordCanary', 'steam',
+    'gameoverlayui', 'gameoverlayui64', 'Overwolf', 'OverwolfBrowser', 'GameBar',
+    'XboxGameBarWidgets', 'RadeonSoftware', 'AMDRSServ', 'Streamlabs OBS',
+    'RTSS', 'EncoderServer64', 'Lightstream')
+
+# Signed interpreters/hosts that can run any unsigned payload: never "trusted" as overlay owners
+$ScriptHosts = @('powershell.exe', 'pwsh.exe', 'powershell_ise.exe', 'rundll32.exe', 'regsvr32.exe',
+    'mshta.exe', 'wscript.exe', 'cscript.exe', 'python.exe', 'pythonw.exe', 'py.exe', 'java.exe',
+    'javaw.exe', 'node.exe', 'dllhost.exe', 'cmd.exe', 'autohotkey.exe', 'autohotkey64.exe', 'autoit3.exe')
+
+# Extensions that matter for deletion / execution traces
+$ExecExt = @('.exe', '.dll', '.sys', '.asi', '.ahk', '.lua', '.bat', '.cmd', '.ps1', '.vbs', '.pf')
+
+# ============================================================================
+#  NATIVE HELPERS (user32 / ntdll / kernel32) - read-only calls only
+# ============================================================================
+if (-not ('ReignPcCheck.Native' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
+
+namespace ReignPcCheck {
+  public class WinInfo {
+    public long Handle; public uint Pid; public string Title; public string ClassName;
+    public long Style; public long ExStyle; public uint Affinity; public bool Cloaked;
+    public int Left; public int Top; public int Right; public int Bottom;
+  }
+  public class UsnJournalInfo {
+    public bool Ok; public int Error; public ulong JournalId; public long FirstUsn;
+    public long NextUsn; public ulong MaxSize;
+  }
+  public class UsnEntry { public string Name; public long TimeStamp; public uint Reason; public ulong FileRef; }
+  public class PrefetchInfo {
+    public string ExeName; public int Version; public string Error;
+    public List<long> RunTimes = new List<long>();
+    public List<string> Files = new List<string>();
+  }
+
+  public static class Native {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr64(IntPtr h, int idx);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong32(IntPtr h, int idx);
+    [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint aff);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint QueryDosDeviceW(string dev, StringBuilder target, int max);
+    [DllImport("ntdll.dll")] static extern uint RtlGetCompressionWorkSpaceSize(ushort fmt, out uint ws, out uint fws);
+    [DllImport("ntdll.dll")] static extern uint RtlDecompressBufferEx(ushort fmt, byte[] ub, int ubSize, byte[] cb, int cbSize, out int finalSize, byte[] ws);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr ov);
+
+    public static List<WinInfo> GetTopWindows() {
+      List<WinInfo> list = new List<WinInfo>();
+      EnumWindowsProc cb = delegate(IntPtr h, IntPtr l) {
+        if (!IsWindowVisible(h)) return true;
+        WinInfo w = new WinInfo();
+        w.Handle = h.ToInt64();
+        uint pid; GetWindowThreadProcessId(h, out pid); w.Pid = pid;
+        StringBuilder sb = new StringBuilder(256); GetWindowTextW(h, sb, sb.Capacity); w.Title = sb.ToString();
+        StringBuilder cn = new StringBuilder(256); GetClassNameW(h, cn, cn.Capacity); w.ClassName = cn.ToString();
+        if (IntPtr.Size == 8) {
+          w.Style = GetWindowLongPtr64(h, -16).ToInt64() & 0xFFFFFFFFL;
+          w.ExStyle = GetWindowLongPtr64(h, -20).ToInt64() & 0xFFFFFFFFL;
+        } else {
+          w.Style = GetWindowLong32(h, -16) & 0xFFFFFFFFL;
+          w.ExStyle = GetWindowLong32(h, -20) & 0xFFFFFFFFL;
+        }
+        uint aff; if (GetWindowDisplayAffinity(h, out aff)) w.Affinity = aff;
+        int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0) w.Cloaked = cloaked != 0;
+        RECT r; if (GetWindowRect(h, out r)) { w.Left = r.Left; w.Top = r.Top; w.Right = r.Right; w.Bottom = r.Bottom; }
+        list.Add(w);
+        return true;
+      };
+      EnumWindows(cb, IntPtr.Zero);
+      GC.KeepAlive(cb);
+      return list;
+    }
+
+    public static string GetDevicePath(string drive) {
+      StringBuilder sb = new StringBuilder(1024);
+      if (QueryDosDeviceW(drive, sb, sb.Capacity) == 0) return null;
+      return sb.ToString();
+    }
+
+    static byte[] Decompress(byte[] data) {
+      if (data.Length < 8) return null;
+      if (data[0] == 0x4D && data[1] == 0x41 && data[2] == 0x4D) {
+        int size = BitConverter.ToInt32(data, 4);
+        if (size <= 0 || size > 64 * 1024 * 1024) return null;
+        uint ws, fws;
+        if (RtlGetCompressionWorkSpaceSize(4, out ws, out fws) != 0) return null;
+        byte[] work = new byte[ws];
+        byte[] outb = new byte[size];
+        byte[] comp = new byte[data.Length - 8];
+        Buffer.BlockCopy(data, 8, comp, 0, comp.Length);
+        int fin;
+        if (RtlDecompressBufferEx(4, outb, size, comp, comp.Length, out fin, work) != 0) return null;
+        return outb;
+      }
+      return data;
+    }
+
+    public static PrefetchInfo ParsePrefetch(string path) {
+      PrefetchInfo p = new PrefetchInfo();
+      try {
+        byte[] d = Decompress(File.ReadAllBytes(path));
+        if (d == null || d.Length < 0x100) { p.Error = "decompress"; return p; }
+        p.Version = BitConverter.ToInt32(d, 0);
+        if (BitConverter.ToInt32(d, 4) != 0x41434353) { p.Error = "signature"; return p; }
+        p.ExeName = Encoding.Unicode.GetString(d, 0x10, 60).Split('\0')[0];
+        int fnOff = BitConverter.ToInt32(d, 0x64);
+        int fnSize = BitConverter.ToInt32(d, 0x68);
+        if (fnOff > 0 && fnSize > 0 && (long)fnOff + fnSize <= d.Length) {
+          string all = Encoding.Unicode.GetString(d, fnOff, fnSize);
+          foreach (string s in all.Split('\0')) if (s.Length > 0) p.Files.Add(s);
+        }
+        int count = p.Version >= 26 ? 8 : 1;
+        int off = p.Version == 17 ? 0x78 : 0x80;
+        for (int i = 0; i < count; i++) {
+          if (off + i * 8 + 8 > d.Length) break;
+          long ft = BitConverter.ToInt64(d, off + i * 8);
+          if (ft > 0) p.RunTimes.Add(ft);
+        }
+      } catch (Exception e) { p.Error = e.Message; }
+      return p;
+    }
+
+    // ---------------- process handles (external cheats keep a handle to the game) ----------------
+    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr buf, int len, out int retLen);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DuplicateHandle(IntPtr srcProc, IntPtr srcHandle, IntPtr tgtProc, out IntPtr tgtHandle, uint access, bool inherit, uint options);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern int GetProcessId(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, IntPtr size, out IntPtr read);
+    [DllImport("kernel32.dll")] static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr addr, out MBI64 mbi, IntPtr len);
+    [DllImport("ntdll.dll")] static extern void RtlGetUnloadEventTraceEx(out IntPtr size, out IntPtr count, out IntPtr trace);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MBI64 {
+      public ulong BaseAddress; public ulong AllocationBase; public uint AllocationProtect; public uint A1;
+      public ulong RegionSize; public uint State; public uint Protect; public uint Type; public uint A2;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool QueryFullProcessImageNameW(IntPtr h, int flags, StringBuilder sb, ref int size);
+
+    // Works with PROCESS_QUERY_LIMITED_INFORMATION, so also for protected processes (antivirus, anti-cheat)
+    public static string GetProcessPath(int pid) {
+      IntPtr h = OpenProcess(0x1000, false, pid);
+      if (h == IntPtr.Zero) return null;
+      try {
+        StringBuilder sb = new StringBuilder(1024); int size = sb.Capacity;
+        return QueryFullProcessImageNameW(h, 0, sb, ref size) ? sb.ToString() : null;
+      } finally { CloseHandle(h); }
+    }
+
+    static byte[] QueryHandleTable() {
+      int len = 1 << 22;
+      for (int i = 0; i < 8; i++) {
+        IntPtr buf = Marshal.AllocHGlobal(len);
+        try {
+          int ret;
+          int st = NtQuerySystemInformation(64, buf, len, out ret);
+          if (st == unchecked((int)0xC0000004)) { len = Math.Max(len * 2, ret + 65536); continue; }
+          if (st != 0) return null;
+          byte[] data = new byte[len];
+          Marshal.Copy(buf, data, 0, len);
+          return data;
+        } finally { Marshal.FreeHGlobal(buf); }
+      }
+      return null;
+    }
+
+    // Returns "ownerPid|targetPid|grantedAccess" for every process handle (in another process) to one of the targets.
+    public static List<string> FindHandlesTo(int[] targets) {
+      List<string> hits = new List<string>();
+      int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+      Dictionary<long, int> own = new Dictionary<long, int>();
+      List<IntPtr> opened = new List<IntPtr>();
+      foreach (int t in targets) {
+        IntPtr h = OpenProcess(0x1000, false, t);
+        if (h != IntPtr.Zero) { own[h.ToInt64()] = t; opened.Add(h); }
+      }
+      Dictionary<int, IntPtr> ownerHandles = new Dictionary<int, IntPtr>();
+      try {
+        if (own.Count == 0) return hits;
+        byte[] d = QueryHandleTable();
+        if (d == null) return hits;
+        long n = BitConverter.ToInt64(d, 0);
+        const int es = 40; const int baseOff = 16;
+        Dictionary<ulong, int> objToPid = new Dictionary<ulong, int>();
+        int procType = -1;
+        for (long i = 0; i < n; i++) {
+          long o = baseOff + i * es; if (o + es > d.Length) break;
+          if ((int)BitConverter.ToUInt64(d, (int)o + 8) != self) continue;
+          long hv = BitConverter.ToInt64(d, (int)o + 16);
+          if (own.ContainsKey(hv)) {
+            objToPid[BitConverter.ToUInt64(d, (int)o)] = own[hv];
+            procType = BitConverter.ToUInt16(d, (int)o + 30);
+          }
+        }
+        if (procType < 0) return hits;
+        bool haveObj = objToPid.Count > 0 && !objToPid.ContainsKey(0UL);
+        HashSet<int> targetSet = new HashSet<int>(targets);
+        IntPtr me = GetCurrentProcess();
+        for (long i = 0; i < n; i++) {
+          int o = (int)(baseOff + i * es); if (o + es > d.Length) break;
+          int owner = (int)BitConverter.ToUInt64(d, o + 8);
+          if (owner == self || owner == 0 || owner == 4) continue;
+          if (BitConverter.ToUInt16(d, o + 30) != procType) continue;
+          uint access = BitConverter.ToUInt32(d, o + 24);
+          if (haveObj) {
+            int tp;
+            if (objToPid.TryGetValue(BitConverter.ToUInt64(d, o), out tp) && tp != owner)
+              hits.Add(owner + "|" + tp + "|" + access);
+          } else {
+            if ((access & 0x3A) == 0 && (access & 0x1F0000) != 0x1F0000) continue;  // only memory/thread rights
+            IntPtr oh;
+            if (!ownerHandles.TryGetValue(owner, out oh)) { oh = OpenProcess(0x40, false, owner); ownerHandles[owner] = oh; }
+            if (oh == IntPtr.Zero) continue;
+            IntPtr dup;
+            if (DuplicateHandle(oh, new IntPtr(BitConverter.ToInt64(d, o + 16)), me, out dup, 0x1000, false, 0)) {
+              int tp = GetProcessId(dup); CloseHandle(dup);
+              if (targetSet.Contains(tp) && tp != owner) hits.Add(owner + "|" + tp + "|" + access);
+            }
+          }
+        }
+      } finally {
+        foreach (IntPtr h in opened) CloseHandle(h);
+        foreach (IntPtr h in ownerHandles.Values) if (h != IntPtr.Zero) CloseHandle(h);
+      }
+      return hits;
+    }
+
+    // ---------------- string scan of a process' private memory (PcaSvc, DPS, Dnscache) ----------------
+    // Only regex matches are returned; no other memory content leaves this function.
+    public static List<string> ScanStrings(int pid, string pattern, string[] needles, int minLen, int maxMatches, long maxBytes) {
+      Regex rx = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+      List<string> res = new List<string>();
+      HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      IntPtr h = OpenProcess(0x0410, false, pid);
+      if (h == IntPtr.Zero) return null;
+      try {
+        ulong addr = 0; long total = 0;
+        byte[] buf = new byte[1 << 20];
+        int mbiSize = Marshal.SizeOf(typeof(MBI64));
+        while (total < maxBytes && res.Count < maxMatches) {
+          MBI64 m;
+          if (VirtualQueryEx(h, new IntPtr((long)addr), out m, new IntPtr(mbiSize)) == IntPtr.Zero) break;
+          ulong next = m.BaseAddress + m.RegionSize;
+          if (next <= addr) break;
+          bool ok = m.State == 0x1000 && m.Type == 0x20000 && (m.Protect & 0x100) == 0 && (m.Protect & 0xEE) != 0;
+          if (ok) {
+            for (ulong off = 0; off < m.RegionSize && res.Count < maxMatches; off += (ulong)buf.Length) {
+              ulong want = Math.Min((ulong)buf.Length, m.RegionSize - off);
+              IntPtr read;
+              if (!ReadProcessMemory(h, new IntPtr((long)(m.BaseAddress + off)), buf, new IntPtr((long)want), out read)) continue;
+              int r = (int)read.ToInt64(); total += r;
+              Extract(buf, r, minLen, rx, needles, res, seen, maxMatches);
+            }
+          }
+          addr = next;
+        }
+      } finally { CloseHandle(h); }
+      return res;
+    }
+
+    static void Check(string s, Regex rx, string[] needles, List<string> res, HashSet<string> seen, int max) {
+      bool any = false;
+      foreach (string nd in needles) { if (s.IndexOf(nd, StringComparison.OrdinalIgnoreCase) >= 0) { any = true; break; } }
+      if (!any) return;
+      foreach (Match mt in rx.Matches(s)) { if (res.Count >= max) return; if (seen.Add(mt.Value)) res.Add(mt.Value); }
+    }
+
+    static void Extract(byte[] b, int len, int minLen, Regex rx, string[] needles, List<string> res, HashSet<string> seen, int max) {
+      // ASCII runs
+      int start = -1;
+      for (int i = 0; i <= len; i++) {
+        bool pr = i < len && b[i] >= 0x20 && b[i] < 0x7F;
+        if (pr) { if (start < 0) start = i; }
+        else if (start >= 0) { if (i - start >= minLen) Check(Encoding.ASCII.GetString(b, start, i - start), rx, needles, res, seen, max); start = -1; }
+      }
+      // UTF-16LE runs (2-byte aligned)
+      start = -1;
+      for (int i = 0; i + 1 <= len; i += 2) {
+        bool pr = i + 1 < len && b[i + 1] == 0 && b[i] >= 0x20 && b[i] < 0x7F;
+        if (pr) { if (start < 0) start = i; }
+        else if (start >= 0) { if ((i - start) / 2 >= minLen) Check(Encoding.Unicode.GetString(b, start, i - start), rx, needles, res, seen, max); start = -1; }
+      }
+    }
+
+    // ---------------- ntdll unload trace: last DLLs unloaded from a process ----------------
+    static bool ReadBytes(IntPtr h, long addr, byte[] buf) {
+      IntPtr r; return ReadProcessMemory(h, new IntPtr(addr), buf, new IntPtr(buf.Length), out r) && r.ToInt64() == buf.Length;
+    }
+
+    public static List<string> GetUnloadedModules(int pid) {
+      List<string> list = new List<string>();
+      IntPtr ps, pc, pt;
+      RtlGetUnloadEventTraceEx(out ps, out pc, out pt);
+      IntPtr h = OpenProcess(0x0410, false, pid);
+      if (h == IntPtr.Zero) return null;
+      try {
+        byte[] b4 = new byte[4]; byte[] b8 = new byte[8];
+        if (!ReadBytes(h, ps.ToInt64(), b4)) return list; uint size = BitConverter.ToUInt32(b4, 0);
+        if (!ReadBytes(h, pc.ToInt64(), b4)) return list; uint count = BitConverter.ToUInt32(b4, 0);
+        if (!ReadBytes(h, pt.ToInt64(), b8)) return list; long arr = BitConverter.ToInt64(b8, 0);
+        if (size < 92 || size > 1024 || count == 0 || count > 1024 || arr == 0) return list;
+        byte[] e = new byte[size];
+        for (uint i = 0; i < count; i++) {
+          if (!ReadBytes(h, arr + (long)i * size, e)) continue;
+          if (BitConverter.ToUInt64(e, 0) == 0) continue;
+          string name = Encoding.Unicode.GetString(e, 28, 64).Split('\0')[0];
+          uint seq = BitConverter.ToUInt32(e, 16);
+          uint ts = BitConverter.ToUInt32(e, 20);
+          if (name.Length > 0) list.Add(name + "|" + seq + "|" + ts);
+        }
+      } finally { CloseHandle(h); }
+      return list;
+    }
+
+    // ---------------- minidump module list (FiveM crash dumps) ----------------
+    public static List<string> MinidumpModules(string path) {
+      List<string> mods = new List<string>();
+      using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+      using (BinaryReader br = new BinaryReader(fs)) {
+        if (fs.Length < 32 || br.ReadUInt32() != 0x504D444D) return mods;
+        br.ReadUInt32();
+        uint ns = br.ReadUInt32(); uint dirRva = br.ReadUInt32();
+        for (uint i = 0; i < ns && i < 256; i++) {
+          fs.Position = dirRva + i * 12;
+          uint type = br.ReadUInt32(); br.ReadUInt32(); uint rva = br.ReadUInt32();
+          if (type != 4) continue;
+          fs.Position = rva; uint cnt = br.ReadUInt32();
+          for (uint j = 0; j < cnt && j < 4096; j++) {
+            fs.Position = rva + 4 + j * 108 + 20;
+            uint nameRva = br.ReadUInt32();
+            if (nameRva + 4 > fs.Length) continue;
+            fs.Position = nameRva; uint nlen = br.ReadUInt32();
+            if (nlen == 0 || nlen > 2048 || nameRva + 4 + nlen > fs.Length) continue;
+            mods.Add(Encoding.Unicode.GetString(br.ReadBytes((int)nlen)));
+          }
+        }
+      }
+      return mods;
+    }
+
+    // ---------------- ShimCache (AppCompatCache, Win10/11 "10ts" entries) ----------------
+    public static List<string> ParseShimCache(byte[] d) {
+      List<string> res = new List<string>();
+      if (d == null || d.Length < 0x40) return res;
+      int pos = BitConverter.ToInt32(d, 0);
+      if (pos < 0x30 || pos > 0x100) pos = 0x34;
+      while (pos + 14 <= d.Length) {
+        if (d[pos] != 0x31 || d[pos + 1] != 0x30 || d[pos + 2] != 0x74 || d[pos + 3] != 0x73) break;
+        int entryLen = BitConverter.ToInt32(d, pos + 8);
+        int pl = BitConverter.ToUInt16(d, pos + 12);
+        if (entryLen <= 0 || pos + 14 + pl + 8 > d.Length) break;
+        string p = Encoding.Unicode.GetString(d, pos + 14, pl);
+        long ft = BitConverter.ToInt64(d, pos + 14 + pl);
+        res.Add(p + "|" + ft);
+        pos += 12 + entryLen;
+      }
+      return res;
+    }
+
+    static SafeFileHandle OpenVolume(string letter) {
+      return CreateFileW("\\\\.\\" + letter + ":", 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+    }
+
+    public static UsnJournalInfo QueryJournal(string letter) {
+      UsnJournalInfo info = new UsnJournalInfo();
+      using (SafeFileHandle h = OpenVolume(letter)) {
+        if (h.IsInvalid) { info.Error = Marshal.GetLastWin32Error(); return info; }
+        byte[] outb = new byte[80]; int ret;
+        if (!DeviceIoControl(h, 0x000900f4, null, 0, outb, outb.Length, out ret, IntPtr.Zero)) {
+          info.Error = Marshal.GetLastWin32Error(); return info;
+        }
+        info.Ok = true;
+        info.JournalId = BitConverter.ToUInt64(outb, 0);
+        info.FirstUsn = BitConverter.ToInt64(outb, 8);
+        info.NextUsn = BitConverter.ToInt64(outb, 16);
+        info.MaxSize = BitConverter.ToUInt64(outb, 40);
+      }
+      return info;
+    }
+
+    // Reads delete records (USN_REASON_FILE_DELETE) for the given extensions, newer than minFileTime.
+    public static List<UsnEntry> ReadDeletes(string letter, long minFileTime, string[] exts, int maxResults) {
+      List<UsnEntry> result = new List<UsnEntry>();
+      UsnJournalInfo info = QueryJournal(letter);
+      if (!info.Ok) return result;
+      HashSet<string> seen = new HashSet<string>();
+      using (SafeFileHandle h = OpenVolume(letter)) {
+        if (h.IsInvalid) return result;
+        byte[] inb = new byte[40];
+        byte[] outb = new byte[128 * 1024];
+        long start = info.FirstUsn;
+        int guard = 0;
+        while (guard++ < 200000) {
+          Array.Clear(inb, 0, inb.Length);
+          BitConverter.GetBytes(start).CopyTo(inb, 0);
+          BitConverter.GetBytes((uint)0x00000200).CopyTo(inb, 8);
+          BitConverter.GetBytes(info.JournalId).CopyTo(inb, 32);
+          int ret;
+          if (!DeviceIoControl(h, 0x000900bb, inb, inb.Length, outb, outb.Length, out ret, IntPtr.Zero)) break;
+          if (ret <= 8) break;
+          long next = BitConverter.ToInt64(outb, 0);
+          int pos = 8;
+          while (pos + 60 <= ret) {
+            int recLen = BitConverter.ToInt32(outb, pos);
+            if (recLen <= 0 || pos + recLen > ret) break;
+            ushort major = BitConverter.ToUInt16(outb, pos + 4);
+            long ts; uint reason; ushort nlen, noff; ulong fref;
+            if (major == 2) {
+              fref = BitConverter.ToUInt64(outb, pos + 8);
+              ts = BitConverter.ToInt64(outb, pos + 32);
+              reason = BitConverter.ToUInt32(outb, pos + 40);
+              nlen = BitConverter.ToUInt16(outb, pos + 56);
+              noff = BitConverter.ToUInt16(outb, pos + 58);
+            } else if (major == 3) {
+              fref = BitConverter.ToUInt64(outb, pos + 8);
+              ts = BitConverter.ToInt64(outb, pos + 48);
+              reason = BitConverter.ToUInt32(outb, pos + 56);
+              nlen = BitConverter.ToUInt16(outb, pos + 72);
+              noff = BitConverter.ToUInt16(outb, pos + 74);
+            } else { pos += recLen; continue; }
+            if (ts >= minFileTime && (reason & 0x200) != 0 && noff + nlen <= recLen) {
+              string name = Encoding.Unicode.GetString(outb, pos + noff, nlen);
+              string lower = name.ToLowerInvariant();
+              bool match = false;
+              foreach (string e in exts) { if (lower.EndsWith(e)) { match = true; break; } }
+              if (match) {
+                string key = fref.ToString() + "|" + lower;
+                if (seen.Add(key)) {
+                  UsnEntry en = new UsnEntry();
+                  en.Name = name; en.TimeStamp = ts; en.Reason = reason; en.FileRef = fref;
+                  result.Add(en);
+                  if (result.Count >= maxResults) return result;
+                }
+              }
+            }
+            pos += recLen;
+          }
+          if (next <= start) break;
+          start = next;
+        }
+      }
+      return result;
+    }
+
+    // ---------------- Registry key last-write time (Amcache first-seen) ----------------
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegQueryInfoKeyW(Microsoft.Win32.SafeHandles.SafeRegistryHandle h, IntPtr cls, IntPtr clsLen, IntPtr res,
+      IntPtr subKeys, IntPtr maxSub, IntPtr maxCls, IntPtr values, IntPtr maxValName, IntPtr maxValLen, IntPtr secDesc, out long lastWrite);
+    public static long KeyLastWrite(Microsoft.Win32.RegistryKey k) {
+      long ft;
+      if (RegQueryInfoKeyW(k.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out ft) != 0) return 0;
+      return ft;
+    }
+
+    // ---------------- PE section names (packer / protector detection) ----------------
+    public static string PeSections(string path) {
+      try {
+        byte[] b = new byte[4096];
+        int n;
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { n = fs.Read(b, 0, b.Length); }
+        if (n < 0x40 || b[0] != 0x4D || b[1] != 0x5A) return null;
+        int pe = BitConverter.ToInt32(b, 0x3C);
+        if (pe <= 0 || pe + 24 > n || b[pe] != 0x50 || b[pe + 1] != 0x45) return null;
+        int count = BitConverter.ToUInt16(b, pe + 6);
+        int optSize = BitConverter.ToUInt16(b, pe + 20);
+        int sec = pe + 24 + optSize;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count && i < 64 && sec + 40 * (i + 1) <= n; i++) {
+          string name = Encoding.ASCII.GetString(b, sec + 40 * i, 8).TrimEnd('\0');
+          if (sb.Length > 0) sb.Append(',');
+          sb.Append(name);
+        }
+        return sb.ToString();
+      } catch { return null; }
+    }
+  }
+
+  // ---------------- Offline hive (Amcache) loaded privately, read-only ----------------
+  public static class Hive {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegLoadAppKeyW(string file, out IntPtr h, int sam, int options, int reserved);
+    public static int LastError = 0;
+    public static Microsoft.Win32.RegistryKey Load(string file) {
+      IntPtr h;
+      LastError = RegLoadAppKeyW(file, out h, 0x20019 /* KEY_READ */, 1 /* REG_PROCESS_APPKEY */, 0);
+      if (LastError != 0) return null;
+      return Microsoft.Win32.RegistryKey.FromHandle(new Microsoft.Win32.SafeHandles.SafeRegistryHandle(h, true));
+    }
+  }
+
+  // ---------------- Minimal read-only SQLite reader (Win11 26xxx Amcache .db files) ----------------
+  // Walks every table-leaf page and returns the text/integer fields of each record, joined by \u001f.
+  public static class Sqlite {
+    static long Varint(byte[] b, ref int p) {
+      long v = 0;
+      for (int i = 0; i < 9; i++) {
+        byte c = b[p++];
+        if (i == 8) { v = (v << 8) | (long)c; break; }
+        v = (v << 7) | ((long)c & 0x7fL);
+        if ((c & 0x80) == 0) break;
+      }
+      return v;
+    }
+    public static List<string> Records(string path) {
+      List<string> res = new List<string>();
+      byte[] d = File.ReadAllBytes(path);
+      if (d.Length < 100 || Encoding.ASCII.GetString(d, 0, 15) != "SQLite format 3") return res;
+      int ps = (d[16] << 8) | d[17]; if (ps == 1) ps = 65536;
+      int usable = ps - d[20];
+      for (long pg = 0; pg * ps < d.Length; pg++) {
+        int bo = (int)(pg * ps), ho = pg == 0 ? bo + 100 : bo;
+        if (ho + 8 > d.Length || d[ho] != 0x0D) continue;
+        int n = (d[ho + 3] << 8) | d[ho + 4];
+        for (int i = 0; i < n; i++) {
+          try {
+            int p = bo + ((d[ho + 8 + 2 * i] << 8) | d[ho + 9 + 2 * i]);
+            long plen = Varint(d, ref p); Varint(d, ref p);
+            int maxLocal = usable - 35, local;
+            if (plen <= maxLocal) local = (int)plen;
+            else { int minLocal = ((usable - 12) * 32 / 255) - 23; int k = minLocal + (int)((plen - minLocal) % (usable - 4)); local = k <= maxLocal ? k : minLocal; }
+            int end = Math.Min(p + local, Math.Min(bo + ps, d.Length));
+            int q = p; long hs = Varint(d, ref q); int hend = p + (int)hs;
+            List<long> types = new List<long>();
+            while (q < hend) types.Add(Varint(d, ref q));
+            int v = hend; StringBuilder sb = new StringBuilder();
+            foreach (long t in types) {
+              int len;
+              if (t >= 12) len = (int)((t - (t % 2 == 1 ? 13 : 12)) / 2);
+              else if (t >= 1 && t <= 4) len = (int)t; else if (t == 5) len = 6; else if (t == 6 || t == 7) len = 8; else len = 0;
+              if (v + len > end) break;
+              if (sb.Length > 0) sb.Append('\u001f');
+              if (t >= 13 && t % 2 == 1) sb.Append(Encoding.UTF8.GetString(d, v, len));
+              else if (t >= 1 && t <= 6) { long iv = 0; for (int j = 0; j < len; j++) iv = (iv << 8) | (long)d[v + j]; if (len < 8 && (d[v] & 0x80) != 0) iv -= (1L << (8 * len)); sb.Append('#').Append(iv); }
+              v += len;
+            }
+            if (sb.Length > 0) res.Add(sb.ToString());
+          } catch { }
+        }
+      }
+      return res;
+    }
+  }
+
+  // ---------------- SRUM (System Resource Usage Monitor) via ESENT ----------------
+  // Reads a recovered COPY of SRUDB.dat read-only: which programs ran (App Resource Usage)
+  // and how much network traffic they made, for ~30 days. Returns "path|lastFileTime|sent|recv".
+  public static class Srum {
+    [StructLayout(LayoutKind.Sequential)]
+    struct JET_COLUMNDEF { public int cbStruct; public uint columnid; public uint coltyp; public ushort wCountry; public ushort langid; public ushort cp; public ushort wCollate; public uint cbMax; public uint grbit; }
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetCreateInstanceW(out IntPtr inst, string name);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetSetSystemParameterW(ref IntPtr inst, IntPtr sesid, int paramid, IntPtr lParam, string sz);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetGetDatabaseFileInfoW(string file, out int value, int cb, int infoLevel);
+    [DllImport("esent.dll")] static extern int JetInit(ref IntPtr inst);
+    [DllImport("esent.dll")] static extern int JetTerm(IntPtr inst);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetBeginSessionW(IntPtr inst, out IntPtr sesid, string user, string pwd);
+    [DllImport("esent.dll")] static extern int JetEndSession(IntPtr sesid, int grbit);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetAttachDatabaseW(IntPtr sesid, string file, int grbit);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetDetachDatabaseW(IntPtr sesid, string file);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetOpenDatabaseW(IntPtr sesid, string file, string connect, out uint dbid, int grbit);
+    [DllImport("esent.dll")] static extern int JetCloseDatabase(IntPtr sesid, uint dbid, int grbit);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetOpenTableW(IntPtr sesid, uint dbid, string table, IntPtr p, int cb, int grbit, out IntPtr tableid);
+    [DllImport("esent.dll")] static extern int JetCloseTable(IntPtr sesid, IntPtr tableid);
+    [DllImport("esent.dll", CharSet = CharSet.Unicode)] static extern int JetGetTableColumnInfoW(IntPtr sesid, IntPtr tableid, string col, ref JET_COLUMNDEF def, int cb, int level);
+    [DllImport("esent.dll")] static extern int JetMove(IntPtr sesid, IntPtr tableid, int row, int grbit);
+    [DllImport("esent.dll")] static extern int JetRetrieveColumn(IntPtr sesid, IntPtr tableid, uint col, byte[] data, int cb, out int actual, int grbit, IntPtr info);
+
+    const string AppTable = "{D10CA2FE-6FCF-4F6D-848E-B2E99266FA89}";
+    const string NetTable = "{973F5D5C-1D90-4944-BE8E-24B94231A174}";
+    public static string LastError = "";
+
+    static uint Col(IntPtr s, IntPtr t, string name) {
+      JET_COLUMNDEF d = new JET_COLUMNDEF(); d.cbStruct = Marshal.SizeOf(typeof(JET_COLUMNDEF));
+      return JetGetTableColumnInfoW(s, t, name, ref d, d.cbStruct, 0) == 0 ? d.columnid : 0;
+    }
+    static long Num(IntPtr s, IntPtr t, uint c, byte[] buf) {
+      int got;
+      if (c == 0 || JetRetrieveColumn(s, t, c, buf, 8, out got, 0, IntPtr.Zero) < 0) return 0;
+      if (got == 1) return buf[0];
+      if (got == 2) return BitConverter.ToInt16(buf, 0);
+      if (got == 4) return BitConverter.ToInt32(buf, 0);
+      if (got == 8) return BitConverter.ToInt64(buf, 0);
+      return 0;
+    }
+    static long Ts(IntPtr s, IntPtr t, uint c, byte[] buf) {
+      int got;
+      if (c == 0 || JetRetrieveColumn(s, t, c, buf, 8, out got, 0, IntPtr.Zero) < 0 || got != 8) return 0;
+      double ole = BitConverter.ToDouble(buf, 0);
+      if (ole < 1 || ole > 2958465) return 0;
+      return DateTime.SpecifyKind(DateTime.FromOADate(ole), DateTimeKind.Utc).ToFileTimeUtc();
+    }
+
+    public static List<string> Read(string dbPath, string workDir) {
+      List<string> res = new List<string>();
+      IntPtr inst = IntPtr.Zero, ses = IntPtr.Zero, none = IntPtr.Zero;
+      uint db = 0;
+      try {
+        int page;
+        if (JetGetDatabaseFileInfoW(dbPath, out page, 4, 17) == 0 && page > 0) JetSetSystemParameterW(ref none, IntPtr.Zero, 64, (IntPtr)page, null);
+        int r = JetCreateInstanceW(out inst, "pccheck" + DateTime.Now.Ticks);
+        if (r < 0) { LastError = "create " + r; return res; }
+        string wd = workDir.EndsWith("\\") ? workDir : workDir + "\\";
+        JetSetSystemParameterW(ref inst, IntPtr.Zero, 0, IntPtr.Zero, wd);   // system path
+        JetSetSystemParameterW(ref inst, IntPtr.Zero, 1, IntPtr.Zero, wd);   // temp path
+        JetSetSystemParameterW(ref inst, IntPtr.Zero, 2, IntPtr.Zero, wd);   // log path
+        JetSetSystemParameterW(ref inst, IntPtr.Zero, 34, IntPtr.Zero, "Off"); // recovery off
+        JetSetSystemParameterW(ref inst, IntPtr.Zero, 45, IntPtr.Zero, null);  // no index checking
+        r = JetInit(ref inst); if (r < 0) { LastError = "init " + r; return res; }
+        r = JetBeginSessionW(inst, out ses, "", ""); if (r < 0) { LastError = "session " + r; return res; }
+        r = JetAttachDatabaseW(ses, dbPath, 1); if (r < 0) { LastError = "attach " + r; return res; }
+        r = JetOpenDatabaseW(ses, dbPath, null, out db, 1); if (r < 0) { LastError = "open " + r; return res; }
+
+        byte[] buf = new byte[4096]; int got;
+        // AppId -> path
+        Dictionary<int, string> ids = new Dictionary<int, string>();
+        IntPtr t;
+        if (JetOpenTableW(ses, db, "SruDbIdMapTable", IntPtr.Zero, 0, 1, out t) == 0) {
+          uint cType = Col(ses, t, "IdType"), cIdx = Col(ses, t, "IdIndex"), cBlob = Col(ses, t, "IdBlob");
+          for (int m = JetMove(ses, t, int.MinValue, 0); m >= 0; m = JetMove(ses, t, 1, 0)) {
+            if (Num(ses, t, cType, buf) != 0) continue;
+            int idx = (int)Num(ses, t, cIdx, buf);
+            if (JetRetrieveColumn(ses, t, cBlob, buf, buf.Length, out got, 0, IntPtr.Zero) < 0 || got < 2) continue;
+            ids[idx] = Encoding.Unicode.GetString(buf, 0, Math.Min(got, buf.Length) & ~1).TrimEnd('\0');
+          }
+          JetCloseTable(ses, t);
+        } else { LastError = "no id map"; return res; }
+
+        Dictionary<int, long[]> agg = new Dictionary<int, long[]>();   // last, sent, recv
+        foreach (string table in new string[] { AppTable, NetTable }) {
+          if (JetOpenTableW(ses, db, table, IntPtr.Zero, 0, 1, out t) != 0) continue;
+          bool net = table == NetTable;
+          uint cApp = Col(ses, t, "AppId"), cTs = Col(ses, t, "TimeStamp"), cS = net ? Col(ses, t, "BytesSent") : 0, cR = net ? Col(ses, t, "BytesRecvd") : 0;
+          for (int m = JetMove(ses, t, int.MinValue, 0); m >= 0; m = JetMove(ses, t, 1, 0)) {
+            int app = (int)Num(ses, t, cApp, buf);
+            long ts = Ts(ses, t, cTs, buf);
+            long[] a;
+            if (!agg.TryGetValue(app, out a)) { a = new long[3]; agg[app] = a; }
+            if (ts > a[0]) a[0] = ts;
+            if (net) { a[1] += Num(ses, t, cS, buf); a[2] += Num(ses, t, cR, buf); }
+          }
+          JetCloseTable(ses, t);
+        }
+        foreach (KeyValuePair<int, long[]> kv in agg) {
+          string p;
+          if (!ids.TryGetValue(kv.Key, out p) || string.IsNullOrEmpty(p)) continue;
+          res.Add(p + "|" + kv.Value[0] + "|" + kv.Value[1] + "|" + kv.Value[2]);
+        }
+      } catch (Exception ex) { LastError = ex.Message; }
+      finally {
+        if (db != 0) JetCloseDatabase(ses, db, 0);
+        if (ses != IntPtr.Zero) { JetDetachDatabaseW(ses, null); JetEndSession(ses, 0); }
+        if (inst != IntPtr.Zero) JetTerm(inst);
+      }
+      return res;
+    }
+  }
+}
+'@
+}
+
+# ============================================================================
+#  CORE HELPERS
+# ============================================================================
+$Findings = New-Object System.Collections.Generic.List[object]
+$Notes = New-Object System.Collections.Generic.List[string]
+$SectionLog = New-Object System.Collections.Generic.List[object]
+$CheckStart = Get-Date
+$Since = $CheckStart.AddDays(-$LookbackDays)
+$SinceFt = $Since.ToFileTime()
+$CheckId = -join ((1..8) | ForEach-Object { '{0:X}' -f (Get-Random -Maximum 16) })
+$SigCache = @{}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Masks user profile names, machine name and user name from any text that goes into the report.
+function Hide-Personal([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $t = $Text -replace '(?i)(\\Users\\)[^\\]+', '$1<user>'
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3) { $t = $t -replace [regex]::Escape($env:USERNAME), '<user>' }
+    if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 3) { $t = $t -replace [regex]::Escape($env:COMPUTERNAME), '<pc>' }
+    $t
+}
+
+function Add-Finding {
+    param(
+        [ValidateSet('HIGH', 'MEDIUM', 'LOW', 'INFO')][string]$Severity,
+        [string]$Category, [string]$Title, [string]$Detail = '', [string]$Evidence = '', [object]$When = $null
+    )
+    $whenText = ''
+    if ($When -is [datetime]) { $whenText = $When.ToString('yyyy-MM-dd HH:mm:ss') }
+    $Findings.Add([pscustomobject]@{
+            Severity = $Severity; Category = $Category; Title = (Hide-Personal $Title)
+            Detail = (Hide-Personal $Detail); Evidence = (Hide-Personal $Evidence); When = $whenText
+        })
+}
+
+function Get-Signer([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return [pscustomobject]@{ Status = 'NoPath'; Signer = '' } }
+    $key = $Path.ToLowerInvariant()
+    if ($SigCache.ContainsKey($key)) { return $SigCache[$key] }
+    $res = [pscustomobject]@{ Status = 'Missing'; Signer = '' }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        try {
+            $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+            $signer = ''
+            if ($s.SignerCertificate) { $signer = ($s.SignerCertificate.Subject -replace '^CN="?([^",]+)"?.*$', '$1') }
+            $res = [pscustomobject]@{ Status = [string]$s.Status; Signer = $signer }
+        } catch { $res = [pscustomobject]@{ Status = 'Error'; Signer = '' } }
+    }
+    $SigCache[$key] = $res
+    $res
+}
+
+function Test-TrustedSigner($Sig) {
+    if ($Sig.Status -ne 'Valid') { return $false }
+    foreach ($t in $TrustedSigners) { if ($Sig.Signer -like "*$t*") { return $true } }
+    $false
+}
+
+function New-KeywordRegex([string[]]$Words) {
+    '(?i)(' + (($Words | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')'
+}
+$RxCheat = New-KeywordRegex $CheatKeywords
+# "loader.exe" only as a word of its own (BypassX-Loader.exe yes, StoreUploader.exe no)
+$RxTool = (New-KeywordRegex $ToolKeywords).Replace('loader\.exe', '(?<![a-z0-9])loader\.exe')
+$RxCleaner = New-KeywordRegex $CleanerKeywords
+$RxMacro = New-KeywordRegex $MacroKeywords
+
+# Returns @{ Severity; Kind; Word } for the strongest keyword match, or $null
+function Find-Keyword([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    if ($Text -match $RxCheat) { return @{ Severity = 'HIGH'; Kind = 'cheat'; Word = $Matches[1] } }
+    if ($Text -match $RxTool) { return @{ Severity = 'MEDIUM'; Kind = 'tool'; Word = $Matches[1] } }
+    if ($Text -match $RxCleaner) { return @{ Severity = 'MEDIUM'; Kind = 'cleaner'; Word = $Matches[1] } }
+    if ($Text -match $RxMacro) { return @{ Severity = 'MEDIUM'; Kind = 'macro'; Word = $Matches[1] } }
+    $null
+}
+
+function Test-UserWritablePath([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    if ($Path -match '(?i)^[a-z]:\\(windows|program files|program files \(x86\))\\') { return $false }
+    if ($Path -match '(?i)\\Users\\|\\Temp\\|\\ProgramData\\|\\\$Recycle\.Bin\\') { return $true }
+    if ($Path -match '(?i)^[a-z]:\\[^\\]+$') { return $true }   # file directly on a drive root
+    if ($Path -match '(?i)^[d-z]:\\') { return $true }          # other drives (non-system)
+    $false
+}
+
+# True when a "missing" executable was only moved by an app update (Discord app-1.0.x,
+# Roblox version-xxx, TikTok 1.41 -> 1.42...): the same file name exists under the app's own folder.
+$UpdateCache = @{}
+function Test-AppUpdated([string]$Path) {
+    $leaf = Split-Path $Path -Leaf
+    $dir = Split-Path $Path -Parent
+    while ($dir -and -not (Test-Path -LiteralPath $dir)) { $dir = Split-Path $dir -Parent }
+    if (-not $dir) { return $false }
+    $broad = '(?i)^[a-z]:\\?$|\\Users\\[^\\]+$|\\AppData$|\\AppData\\(Local|Roaming|LocalLow)$|\\Temp$|\\Downloads$|\\Desktop$|\\Documents$|^[a-z]:\\ProgramData$|^[a-z]:\\Users$'
+    if ($dir -match $broad) { return $false }
+    $key = "$dir|$leaf".ToLowerInvariant()
+    if (-not $UpdateCache.ContainsKey($key)) {
+        $hit = Get-ChildItem -LiteralPath $dir -Filter $leaf -Recurse -Depth 8 -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+        $UpdateCache[$key] = [bool]$hit
+    }
+    $UpdateCache[$key]
+}
+
+# Severity for an executable that ran and no longer exists (no signature match)
+function Get-DeletedSeverity([string]$Path) {
+    if ($Path -match '(?i)\\Users\\[^\\]+\\(Downloads|Desktop|Documents|OneDrive[^\\]*)\\' -or $Path -match '(?i)^[a-z]:\\[^\\]+$') { return 'MEDIUM' }
+    'LOW'
+}
+
+# ---------------------------------------------------------------------------
+#  Execution-trace correlation: every source (BAM, Prefetch, PCA, UserAssist,
+#  MuiCache, ShimCache, service memory...) adds here; one finding per program
+#  is emitted at the end with all the sources that saw it.
+# ---------------------------------------------------------------------------
+$ExecTraces = @{}
+$UsnDeleted = @{}   # lower-case file name -> deletion time (from the NTFS journal)
+
+# FiveM play sessions (Start/End/Source), from CitizenFX logs + the running game.
+# Every timed execution is placed against them: before / during / after playing.
+$FiveMSessions = New-Object System.Collections.Generic.List[object]
+$FiveMGameStarts = New-Object System.Collections.Generic.List[datetime]   # GTAProcess starts (Prefetch)
+$FiveMLogStarts = @()
+# Programs that legitimately run and then delete themselves, and developer tool folders
+$InstallerNames = '(?i)(setup|install|updat|uninst|redist|runtime|vc_?redist|app_package|dotnet|driver|bootstrap|squirrel)'
+$DevToolPaths = '(?i)\\(node_modules|\.cargo|\.rustup|go\\bin|\.bun|\.deno|\.npm|pnpm|\.turbo|scoop\\apps|ffmpeg[^\\]*)\\'
+
+function Get-SessionRelation($Times) {
+    if ($FiveMSessions.Count -eq 0 -or -not $Times) { return $null }
+    $before = $null
+    foreach ($tm in $Times) {
+        foreach ($s in $FiveMSessions) {
+            if ($tm -ge $s.Start -and $tm -le $s.End) {
+                return [pscustomobject]@{ Kind = 'during'; Session = $s; When = $tm
+                    Text = ('rulat IN TIMPUL sesiunii FiveM {0:yyyy-MM-dd HH:mm}-{1:HH:mm} (la {2:N0} min dupa pornirea jocului)' -f $s.Start, $s.End, ($tm - $s.Start).TotalMinutes) }
+            }
+            $d = ($s.Start - $tm).TotalMinutes
+            if ($d -gt 0 -and $d -le 15 -and -not $before) {
+                $before = [pscustomobject]@{ Kind = 'before'; Session = $s; When = $tm
+                    Text = ('rulat cu {0:N0} min INAINTE de pornirea FiveM ({1:yyyy-MM-dd HH:mm}) - tiparul unui injector/loader' -f [Math]::Max(1, $d), $s.Start) }
+            }
+        }
+    }
+    $before
+}
+
+# Game starts (Prefetch) that no CitizenFX session covers, while an older log still exists
+# (so log rotation cannot explain the gap). Pure: unit-testable.
+function Get-MissingSessionLog($GameStarts, $LogStarts, $Sessions, [datetime]$Since) {
+    $oldestLog = ($LogStarts | Measure-Object -Minimum).Minimum
+    foreach ($gs in ($GameStarts | Where-Object { $_ -ge $Since } | Sort-Object -Unique)) {
+        if (-not $oldestLog -or $gs -lt $oldestLog) { continue }
+        $covered = $false
+        foreach ($s in $Sessions) { if ($gs -ge $s.Start.AddMinutes(-2) -and $gs -le $s.End.AddMinutes(2)) { $covered = $true; break } }
+        if (-not $covered) { $gs }
+    }
+}
+# Is the path part of FiveM / GTA itself (never "suspicious because it ran during the game")?
+function Test-GamePath([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return $false }
+    foreach ($a in $FiveMApps) { if ($Path.StartsWith($a, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    if ($GtaDir -and $Path.StartsWith($GtaDir, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $false
+}
+
+function Add-ExecTrace([string]$Path, [string]$Source, $When = $null) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $p = (Convert-DevicePath $Path.Trim().Trim('"')) -replace '^\\\\\?\\', ''
+    if ($p -notmatch '(?i)\.(exe|dll|sys|bat|cmd|ps1|ahk|vbs|scr|com)$') { return }
+    $hasPath = $p -match '^[A-Za-z]:\\'
+    $name = if ($p.Contains('\')) { Split-Path $p -Leaf } else { $p }
+    $key = if ($hasPath) { $p.ToLowerInvariant() } else { 'name:' + $name.ToLowerInvariant() }
+    if (-not $ExecTraces.ContainsKey($key)) {
+        $ExecTraces[$key] = [pscustomobject]@{ Path = $(if ($hasPath) { $p } else { '' }); Name = $name; Sources = (New-Object System.Collections.Generic.HashSet[string]); Last = $null; Times = (New-Object System.Collections.Generic.List[datetime]); Sha1 = ''; FirstSeen = $null; NetSent = [long]0; NetRecv = [long]0 }
+    }
+    $t = $ExecTraces[$key]
+    [void]$t.Sources.Add($Source)
+    if ($When -is [datetime]) { if (-not $t.Times.Contains($When)) { $t.Times.Add($When) }; if ($null -eq $t.Last -or $When -gt $t.Last) { $t.Last = $When } }
+    $script:LastTrace = $t
+}
+
+# Is a (max 32-char, from the unload trace) DLL name present in Windows or in one of the app roots?
+$DllIndex = @{}
+# Hook DLLs that legit overlays / recorders inject into games (and unload again)
+$KnownHookDlls = '(?i)^(gameoverlayrenderer(64)?|discord_hook|discordhook|discord_overlay|medal-?hook|rtsshooks|nvspcap|nvcamera|nvgpucomp|graphics-hook|ow-graphics-hook|ow-overlay|obs-|amdhook|amdlvr|gamebar|reshade|sshook|razer|steelseries|uplay_overlay|igo64|eoverlay|epicoverlay|eos(sdk|ovh)).*\.dll$'
+function Test-KnownDllName([string]$Name, [string[]]$Roots) {
+    $n = $Name.ToLowerInvariant()
+    foreach ($sys in "$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64") {
+        if (Test-Path -LiteralPath (Join-Path $sys $Name)) { return $true }
+        # subfolders such as System32\wbem, \downlevel, \DriverStore (indexed once)
+        $k = $sys.ToLowerInvariant()
+        if (-not $DllIndex.ContainsKey($k)) {
+            $set = New-Object System.Collections.Generic.HashSet[string]
+            Get-ChildItem -LiteralPath $sys -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                Get-ChildItem -LiteralPath $_.FullName -Filter '*.dll' -Recurse -Depth 4 -File -ErrorAction SilentlyContinue | ForEach-Object { [void]$set.Add($_.Name.ToLowerInvariant()) }
+            }
+            $DllIndex[$k] = $set
+        }
+        if ($DllIndex[$k].Contains($n)) { return $true }
+    }
+    if ($n -match $KnownHookDlls) { return $true }
+    foreach ($r in $Roots) {
+        if (-not $r -or -not (Test-Path -LiteralPath $r)) { continue }
+        $k = $r.ToLowerInvariant()
+        if (-not $DllIndex.ContainsKey($k)) {
+            $set = New-Object System.Collections.Generic.HashSet[string]
+            Get-ChildItem -LiteralPath $r -Recurse -Depth 8 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(dll|asi|drv|ocx|node)$' } | ForEach-Object { [void]$set.Add($_.Name.ToLowerInvariant()) }
+            $DllIndex[$k] = $set
+        }
+        if ($DllIndex[$k].Contains($n)) { return $true }
+        # names in the unload trace are cut at 31 chars
+        if ($n.Length -ge 31) { foreach ($x in $DllIndex[$k]) { if ($x.StartsWith($n)) { return $true } } }
+    }
+    $false
+}
+
+# Decides whether trace-keeping services were restarted after boot (pure: unit-testable).
+# Starts: hashtable service name -> process start time.
+function Get-RestartedService([datetime]$Boot, [hashtable]$Starts) {
+    $list = @($Starts.Keys | Where-Object { $Starts[$_] -gt $Boot.AddMinutes(15) } | ForEach-Object { [pscustomobject]@{ Name = $_; Started = $Starts[$_] } } | Sort-Object Started)
+    $sev = $null
+    if ($list.Count -gt 0) { $sev = if ($list.Count -ge 2 -or @($list | Where-Object { $_.Name -in 'PcaSvc', 'DPS', 'EventLog' }).Count -gt 0) { 'HIGH' } else { 'MEDIUM' } }
+    [pscustomobject]@{ List = $list; Severity = $sev }
+}
+function Write-Step([string]$Text) { Write-Host ("  > " + $Text) -ForegroundColor Cyan }
+
+function Invoke-Section([string]$Name, [scriptblock]$Body) {
+    Write-Step $Name
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $ok = $true
+    try { & $Body } catch { $ok = $false; $Notes.Add("Sectiunea '$Name' a esuat: $($_.Exception.Message)") }
+    $sw.Stop()
+    $SectionLog.Add([pscustomobject]@{ name = $Name; seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1); ok = $ok })
+    Write-Host ("    ok ({0:N1}s)" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+}
+
+# Drive-letter maps for converting \Device\HarddiskVolumeN and \VOLUME{..-serial} paths
+$FixedDrives = @()
+$DeviceMap = @{}
+$SerialMap = @{}
+try {
+    $FixedDrives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction Stop)
+    foreach ($d in $FixedDrives) {
+        $dev = [ReignPcCheck.Native]::GetDevicePath($d.DeviceID)
+        if ($dev) { $DeviceMap[$dev.ToLowerInvariant()] = $d.DeviceID }
+        if ($d.VolumeSerialNumber) { $SerialMap[$d.VolumeSerialNumber.ToLowerInvariant()] = $d.DeviceID }
+    }
+} catch { }
+
+$GtaDir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Rockstar Games\Grand Theft Auto V' -Name InstallFolder -ErrorAction SilentlyContinue).InstallFolder
+if ($GtaDir) { $GtaDir = $GtaDir.TrimEnd('\') }
+
+function Convert-DevicePath([string]$Path) {
+    if ($Path -match '(?i)^(\\Device\\HarddiskVolume\d+)(\\.*)$') {
+        $k = $Matches[1].ToLowerInvariant()
+        if ($DeviceMap.ContainsKey($k)) { return $DeviceMap[$k] + $Matches[2] }
+    }
+    if ($Path -match '(?i)^\\VOLUME\{[0-9a-f]+-([0-9a-f]{8})\}(\\.*)$') {
+        $k = $Matches[1].ToLowerInvariant()
+        if ($SerialMap.ContainsKey($k)) { return $SerialMap[$k] + $Matches[2] }
+    }
+    $Path
+}
+
+# ============================================================================
+#  ELEVATION + CONSENT
+# ============================================================================
+if (-not (Test-IsAdmin) -and -not $DevNoAdmin) {
+    if ($ScriptPath) {
+        Write-Host 'PC Check are nevoie de drepturi de Administrator. Se cere elevare (UAC)...' -ForegroundColor Yellow
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$ScriptPath`"", '-LookbackDays', $LookbackDays)
+        if ($ReportDir) { $argList += @('-ReportDir', "`"$ReportDir`"") }
+        if ($Launcher) { $argList += @('-Launcher', "`"$Launcher`"") }
+        if ($AcceptConsent) { $argList += '-AcceptConsent' }
+        if ($NoSelfDelete) { $argList += '-NoSelfDelete' }
+        if ($SkipUsn) { $argList += '-SkipUsn' }
+        if ($NoGameMemory) { $argList += '-NoGameMemory' }
+        if ($HashList) { $argList += @('-HashList', "`"$HashList`"") }
+        try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -Wait } catch {
+            Write-Host 'Elevarea a fost refuzata. PC Check nu poate rula fara Administrator.' -ForegroundColor Red
+        }
+    } else {
+        Write-Host 'Ruleaza ca Administrator: Win+R -> comanda -> Ctrl+Shift+Enter.' -ForegroundColor Red
+    }
+    return
+}
+
+Clear-Host
+Write-Host ''
+Write-Host '  =====================================================' -ForegroundColor DarkCyan
+Write-Host "   FiveM PC CHECK  v$ScriptVersion   |   ID verificare: $CheckId" -ForegroundColor White
+Write-Host '  =====================================================' -ForegroundColor DarkCyan
+Write-Host ''
+Write-Host '  Ce verifica (DOAR citire, nimic nu este modificat):' -ForegroundColor Gray
+Write-Host '   - procese, ferestre/overlay-uri si DLL-uri injectate in FiveM / OBS / NVIDIA / Medal / Discord'
+Write-Host '   - urme de programe rulate si sterse (BAM, Prefetch, Amcache, SRUM, Jump Lists, jurnal NTFS, Recycle Bin)'
+Write-Host '   - amprenta SHA1/SHA256 a executabilelor rulate (comparata cu o lista de cheat-uri, daca staff-ul o da)'
+Write-Host '   - stergere de loguri, excluderi Defender, drivere suspecte, test-signing'
+Write-Host '   - programe care au acces la memoria FiveM (cheat-uri externe)'
+Write-Host '   - urme in memoria serviciilor Windows (PcaSvc, DPS, DNS): se extrag DOAR nume de'
+Write-Host '     programe (.exe/.dll) si domenii care se potrivesc cu liste de cheat-uri'
+Write-Host ''
+Write-Host '  Ce NU colecteaza:' -ForegroundColor Gray
+Write-Host '   - fisiere personale, poze, documente, istoric browser, parole, conturi'
+Write-Host '   - screenshot-uri, IP, serial-uri hardware / HWID; numele userului si al PC-ului sunt mascate'
+Write-Host '   - documente deschise: din Jump Lists se extrag DOAR cai de executabile si arhive cu nume de cheat'
+Write-Host '   - NU trimite nimic pe internet. Raportul ramane doar pe Desktop-ul tau.'
+Write-Host ''
+if (-not $AcceptConsent) {
+    $answer = Read-Host '  Scrie DA pentru a accepta verificarea'
+    if ($answer -notmatch '^(?i)(da|yes|y)$') { Write-Host '  Verificare anulata.' -ForegroundColor Yellow; return }
+}
+Write-Host ''
+
+# ============================================================================
+#  1. SYSTEM INTEGRITY / ANTI-FORENSICS
+# ============================================================================
+$BootTime = $null
+$PrefetchCount = 0
+$FiveMApps = @()
+# SeDebugPrivilege (admin only): needed to read service memory and the system handle table
+if (Test-IsAdmin) { try { [System.Diagnostics.Process]::EnterDebugMode() } catch { } }
+if (-not (Test-IsAdmin)) {
+    Add-Finding MEDIUM 'Sistem' 'Verificare rulata FARA Administrator' 'Prefetch, USN, Security log si o parte din procese nu pot fi citite: rezultatul este INCOMPLET si nu poate fi folosit ca PC check valid.'
+}
+Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $script:BootTime = $os.LastBootUpTime
+    $up = (Get-Date) - $os.LastBootUpTime
+    Add-Finding INFO 'Sistem' 'Informatii sistem' ("{0} build {1}; pornit de {2:N1} ore; instalat {3:yyyy-MM-dd}" -f $os.Caption, $os.BuildNumber, $up.TotalHours, $os.InstallDate)
+    if ($up.TotalMinutes -lt 30) {
+        Add-Finding MEDIUM 'Anti-forensic' 'PC repornit chiar inainte de verificare' ("Uptime {0:N0} minute. Un restart sterge urmele din memorie ale cheat-urilor." -f $up.TotalMinutes) '' $os.LastBootUpTime
+    }
+    if (((Get-Date) - $os.InstallDate).TotalDays -lt $LookbackDays) {
+        Add-Finding MEDIUM 'Anti-forensic' 'Windows reinstalat recent' 'Instalarea Windows este mai noua decat perioada verificata; urmele vechi nu mai exista.' '' $os.InstallDate
+    }
+
+    $opts = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
+    if ($opts -match 'TESTSIGNING') { Add-Finding HIGH 'Kernel' 'Test-signing activ' 'Permite incarcarea de drivere nesemnate (folosit de cheat-uri kernel).' $opts }
+    if ($opts -match 'DISABLE_INTEGRITY_CHECKS') { Add-Finding HIGH 'Kernel' 'Integrity checks dezactivate' 'nointegritychecks activ in boot.' $opts }
+    if ($opts -match '(^|\s)DEBUG') { Add-Finding MEDIUM 'Kernel' 'Kernel debug activ' 'Boot cu debugger kernel activ.' $opts }
+
+    try {
+        $sb = Confirm-SecureBootUEFI -ErrorAction Stop
+        if (-not $sb) { Add-Finding LOW 'Kernel' 'Secure Boot dezactivat' 'Nu e dovada, dar faciliteaza drivere/bootkit-uri de cheat.' }
+    } catch { }
+
+    try {
+        $dg = Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction Stop
+        $hvci = $dg.SecurityServicesRunning -contains 2
+        Add-Finding INFO 'Kernel' 'Memory Integrity (HVCI)' ("HVCI ruleaza: {0}" -f $hvci)
+    } catch { }
+
+    $pf = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name EnablePrefetcher -ErrorAction SilentlyContinue).EnablePrefetcher
+    if ($null -ne $pf -and $pf -eq 0) { Add-Finding HIGH 'Anti-forensic' 'Prefetch dezactivat' 'EnablePrefetcher=0: Windows nu mai inregistreaza programele rulate.' }
+    $sysmain = Get-Service -Name SysMain -ErrorAction SilentlyContinue
+    if ($sysmain -and $sysmain.Status -ne 'Running') { Add-Finding MEDIUM 'Anti-forensic' 'Serviciul SysMain oprit' ("Status: {0}, StartType: {1}. Prefetch nu se mai actualizeaza." -f $sysmain.Status, $sysmain.StartType) }
+    $bam = Get-Service -Name bam -ErrorAction SilentlyContinue
+    if ($bam -and $bam.StartType -eq 'Disabled') { Add-Finding HIGH 'Anti-forensic' 'Serviciul BAM dezactivat' 'BAM inregistreaza executia programelor; dezactivarea lui ascunde urme.' }
+
+    $eventLog = Get-Service -Name EventLog -ErrorAction SilentlyContinue
+    if ($eventLog -and $eventLog.Status -ne 'Running') { Add-Finding HIGH 'Anti-forensic' 'Event Log oprit' 'Serviciul Windows Event Log nu ruleaza.' }
+
+    # Microsoft vulnerable driver blocklist switched off by hand: the usual first step before
+    # mapping a kernel cheat with a signed-but-vulnerable driver (kdmapper + iqvw64e etc.)
+    $vdb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
+    if ($null -ne $vdb -and $vdb -eq 0) { Add-Finding LOW 'Kernel' 'Blocklist-ul de drivere vulnerabile este dezactivat' 'VulnerableDriverBlocklistEnable=0: Windows permite drivere semnate dar vulnerabile, folosite pentru incarcarea cheat-urilor kernel. Il opresc si unii utilizatori legitimi (drivere vechi RGB / fan control): context, nu dovada. Devine relevant impreuna cu un driver vulnerabil incarcat (sectiunea Kernel).' 'HKLM\SYSTEM\CurrentControlSet\Control\CI\Config' }
+
+    # Trace-keeping services restarted after boot: restarting PcaSvc / DPS / Dnscache / SysMain
+    # empties exactly the memory this check reads (a known "clean before screenshare" trick).
+    $restarted = @()
+    $svcProcs = @{}
+    Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'PcaSvc', 'DPS', 'Dnscache', 'SysMain', 'DiagTrack', 'EventLog' -and $_.ProcessId -gt 0 } | ForEach-Object { $svcProcs[$_.Name] = [int]$_.ProcessId }
+    $starts = @{}
+    foreach ($name in $svcProcs.Keys) {
+        $pr = Get-CimInstance Win32_Process -Filter "ProcessId=$($svcProcs[$name])" -ErrorAction SilentlyContinue
+        if ($pr -and $pr.CreationDate) { $starts[$name] = $pr.CreationDate }
+    }
+    $rs = Get-RestartedService $os.LastBootUpTime $starts
+    $restarted = $rs.List
+    if ($restarted.Count -gt 0) {
+        $sev = $rs.Severity
+        $last = ($restarted | Sort-Object Started -Descending | Select-Object -First 1).Started
+        Add-Finding $sev 'Anti-forensic' "Servicii de urmarire repornite dupa boot: $(($restarted | ForEach-Object Name) -join ', ')" ("Procesul serviciului a pornit dupa boot-ul PC-ului (boot {0:yyyy-MM-dd HH:mm}). Repornirea sterge urmele din memoria serviciului (programe rulate, domenii DNS); este o metoda cunoscuta de curatare inainte de screenshare. Un update Windows poate reporni rar un serviciu." -f $os.LastBootUpTime) (($restarted | ForEach-Object { '{0} pornit la {1:yyyy-MM-dd HH:mm:ss}' -f $_.Name, $_.Started }) -join ' | ') $last
+    }
+
+    # Defender
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if (-not $mp.RealTimeProtectionEnabled) { Add-Finding MEDIUM 'Defender' 'Protectie in timp real oprita' 'Windows Defender Real-Time Protection este dezactivat (poate exista alt antivirus).' }
+        $pref = Get-MpPreference -ErrorAction Stop
+        foreach ($p in @($pref.ExclusionPath)) {
+            if ($p -and $p -notmatch '^N/A') {
+                $sev = 'MEDIUM'; if (Find-Keyword $p) { $sev = 'HIGH' }
+                Add-Finding $sev 'Defender' 'Excludere Defender (folder)' 'Cheat-urile cer des excluderi ca sa nu fie sterse.' $p
+            }
+        }
+        foreach ($p in @($pref.ExclusionProcess)) { if ($p -and $p -notmatch '^N/A') { Add-Finding MEDIUM 'Defender' 'Excludere Defender (proces)' '' $p } }
+        foreach ($p in @($pref.ExclusionExtension)) { if ($p -and $p -notmatch '^N/A') { Add-Finding MEDIUM 'Defender' 'Excludere Defender (extensie)' '' $p } }
+        $det = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $Since })
+        foreach ($d in $det) {
+            $threat = Get-MpThreat -ThreatID $d.ThreatID -ErrorAction SilentlyContinue
+            $res = ($d.Resources | Where-Object { $_ -match '(?i)file:_' } | Select-Object -First 3) -join '; '
+            $sev = 'MEDIUM'; if ((Find-Keyword "$($threat.ThreatName) $res") -or $threat.ThreatName -match '(?i)HackTool|GameHack|Cheat') { $sev = 'HIGH' }
+            Add-Finding $sev 'Defender' ("Detectie Defender: {0}" -f $threat.ThreatName) 'Defender a detectat un fisier in perioada verificata.' $res $d.InitialDetectionTime
+        }
+    } catch { $Notes.Add('Windows Defender indisponibil (alt antivirus sau serviciu oprit).') }
+}
+
+# ============================================================================
+#  2. EVENT LOGS (cleared logs, driver installs, Defender tampering)
+# ============================================================================
+Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
+    $queries = @(
+        @{ Log = 'System'; Id = 104; Sev = 'HIGH'; Title = 'Log de evenimente sters (System 104)' },
+        @{ Log = 'Security'; Id = 1102; Sev = 'HIGH'; Title = 'Log Security sters (1102)' }
+    )
+    foreach ($q in $queries) {
+        try {
+            # Only the Eventlog provider means "log cleared"; other drivers reuse ID 104
+            $ev = Get-WinEvent -FilterHashtable @{ LogName = $q.Log; Id = $q.Id; StartTime = $Since; ProviderName = 'Microsoft-Windows-Eventlog' } -ErrorAction Stop
+            foreach ($e in $ev) {
+                $channel = $q.Log
+                if ($q.Id -eq 104 -and $e.Properties.Count -ge 3) { $channel = [string]$e.Properties[2].Value }
+                Add-Finding $q.Sev 'Anti-forensic' "$($q.Title): $channel" 'Cineva a golit un jurnal Windows in perioada verificata.' "Log golit: $channel" $e.TimeCreated
+            }
+        } catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $Notes.Add("Nu s-a putut citi $($q.Log)/$($q.Id): $($_.Exception.Message)") } }
+    }
+
+    # Oldest remaining events: a log that starts very recently was probably cleared
+    foreach ($log in 'System', 'Application', 'Security') {
+        try {
+            $first = Get-WinEvent -LogName $log -MaxEvents 1 -Oldest -ErrorAction Stop
+            if ($first -and $BootTime -and $first.TimeCreated -gt $Since -and $first.TimeCreated -gt $BootTime.AddMinutes(5)) {
+                Add-Finding MEDIUM 'Anti-forensic' "Logul $log incepe foarte recent" 'Cel mai vechi eveniment este mai nou decat pornirea PC-ului: log golit sau limitat artificial.' '' $first.TimeCreated
+            }
+        } catch { }
+    }
+
+    # Service / driver installations (kdmapper & co register a temporary service)
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7045; StartTime = $Since } -ErrorAction Stop
+        foreach ($e in $ev) {
+            $svc = [string]$e.Properties[0].Value; $img = [string]$e.Properties[1].Value
+            $lowImg = $img.ToLowerInvariant()
+            $hit = $null
+            foreach ($d in $DriverHigh) { if ($lowImg.Contains($d)) { $hit = 'HIGH' } }
+            if (-not $hit) { foreach ($d in $DriverMedium) { if ($lowImg.Contains($d)) { $hit = 'MEDIUM' } } }
+            $kw = Find-Keyword "$svc $img"
+            if ($kw) { $hit = $kw.Severity }
+            $isDriver = $lowImg -match '\.sys'
+            $cleanImg = $img -replace '^\\\?\?\\', ''
+            if (-not $hit -and $isDriver -and (Test-UserWritablePath $cleanImg)) { $hit = 'HIGH' }
+            if ($hit) {
+                Add-Finding $hit 'Kernel' "Serviciu/driver instalat: $svc" 'Instalare de driver/serviciu suspect in perioada verificata (metoda tipica de incarcare a cheat-urilor kernel).' $img $e.TimeCreated
+            } elseif ($isDriver) {
+                $exists = Test-Path -LiteralPath (($cleanImg -replace '(?i)^\\SystemRoot', $env:SystemRoot) -replace '(?i)^system32', "$env:SystemRoot\System32")
+                if (-not $exists) {
+                    Add-Finding MEDIUM 'Kernel' "Driver instalat apoi sters: $svc" 'Driverul a fost instalat in perioada verificata, dar fisierul nu mai exista.' $img $e.TimeCreated
+                } else {
+                    Add-Finding INFO 'Kernel' "Driver instalat recent: $svc" '' $img $e.TimeCreated
+                }
+            }
+        }
+    } catch { }
+
+    # Defender: RTP disabled (5001) and configuration changes with exclusions (5007)
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 5001, 5007; StartTime = $Since } -ErrorAction Stop
+        foreach ($e in $ev) {
+            if ($e.Id -eq 5001) { Add-Finding MEDIUM 'Defender' 'Protectie Defender oprita (5001)' 'Real-time protection a fost dezactivata.' '' $e.TimeCreated }
+            elseif ($e.Message -match '(?i)\\Exclusions\\[^\s]+') { Add-Finding MEDIUM 'Defender' 'Excludere Defender adaugata/modificata (5007)' '' $Matches[0] $e.TimeCreated }
+        }
+    } catch { }
+
+    # PowerShell history: only lines that match anti-forensic commands are reported
+    $hist = Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'
+    if (Test-Path -LiteralPath $hist) {
+        $rx = '(?i)usn\s+deletejournal|wevtutil\s+(cl|clear-log)|Clear-EventLog|Remove-EventLog|\\Prefetch|bam\\State|Add-MpPreference.*Exclusion|Set-MpPreference.*(Exclusion|DisableRealtime)|EnablePrefetcher|sdelete|cipher\s+/w'
+        $lines = Select-String -LiteralPath $hist -Pattern $rx -ErrorAction SilentlyContinue | Select-Object -Last 20
+        foreach ($l in $lines) { Add-Finding HIGH 'Anti-forensic' 'Comanda de stergere urme in istoric PowerShell' 'Doar liniile care se potrivesc cu comenzi anti-forensice sunt raportate.' $l.Line }
+    }
+}
+
+# ============================================================================
+#  3. PROCESSES
+# ============================================================================
+$ProcById = @{}
+Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
+            $ep = [string]$_.ExecutablePath
+            if (-not $ep -and $_.ProcessId -gt 4) { $ep = [string][ReignPcCheck.Native]::GetProcessPath([int]$_.ProcessId) }
+            if ($ep.StartsWith('\\?\')) { $ep = $ep.Substring(4) }
+            [pscustomobject]@{ Name = [string]$_.Name; ProcessId = [int]$_.ProcessId; ExecutablePath = $ep; Started = $_.CreationDate; ParentId = [int]$_.ParentProcessId }
+        })
+    foreach ($p in $procs) { $script:ProcById[$p.ProcessId] = $p }
+    $sysNames = @('svchost.exe', 'csrss.exe', 'lsass.exe', 'explorer.exe', 'dwm.exe', 'conhost.exe', 'smss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'rundll32.exe', 'taskhostw.exe', 'runtimebroker.exe', 'spoolsv.exe')
+    foreach ($p in $procs) {
+        $path = $p.ExecutablePath
+        $name = $p.Name
+        $meta = ''
+        if ($path -and (Test-Path -LiteralPath $path)) {
+            try {
+                $vi = (Get-Item -LiteralPath $path).VersionInfo
+                $meta = "$($vi.OriginalFilename) $($vi.ProductName) $($vi.FileDescription) $($vi.InternalName)"
+            } catch { }
+        }
+        $kw = Find-Keyword "$name $path"
+        $kwMeta = $null; if (-not $kw) { $kwMeta = Find-Keyword $meta }
+        if ($kw) {
+            Add-Finding $kw.Severity 'Proces' "Proces activ: $name" "Potrivire '$($kw.Word)' ($($kw.Kind))." $path
+        } elseif ($kwMeta) {
+            Add-Finding 'HIGH' 'Proces' "Program redenumit: $name" "Metadatele fisierului indica '$($kwMeta.Word)' ($($kwMeta.Kind)) dar procesul are alt nume." "$path | $meta"
+        }
+        if ($path -and $path -match '^[A-Za-z]:\\' -and -not (Test-Path -LiteralPath $path)) {
+            Add-Finding HIGH 'Proces' "Proces care ruleaza dintr-un fisier STERS: $name" 'Executabilul a fost sters de pe disc in timp ce programul ruleaza (tehnica de ascundere a loaderelor).' $path
+        }
+        if ($sysNames -contains $name.ToLowerInvariant() -and $path -and $path -notmatch '(?i)^[a-z]:\\windows\\') {
+            Add-Finding HIGH 'Proces' "Proces care imita un proces Windows: $name" 'Ruleaza din afara folderului Windows.' $path
+        }
+        if (-not $kw -and -not $kwMeta -and $path -and (Test-UserWritablePath $path)) {
+            $sig = Get-Signer $path
+            if ($sig.Status -ne 'Valid') {
+                Add-Finding LOW 'Proces' "Proces nesemnat din folder de user: $name" "Semnatura: $($sig.Status). De verificat manual." $path
+            }
+        }
+    }
+}
+
+# ============================================================================
+#  4. WINDOWS / OVERLAYS (stream-proof + hijacked legit overlays)
+# ============================================================================
+$FiveMPids = @()
+Invoke-Section 'Ferestre si overlay-uri (stream-proof, hijack NVIDIA/Medal/OBS/Discord)' {
+    $wins = [ReignPcCheck.Native]::GetTopWindows()
+    $script:FiveMPids = @($ProcById.Values | Where-Object { $_.Name -match '(?i)^FiveM_.*GTAProcess\.exe$|^GTA5\.exe$|^FiveM_.*\.exe$' } | ForEach-Object { [int]$_.ProcessId })
+    $gameWin = $wins | Where-Object { $FiveMPids -contains [int]$_.Pid -and -not $_.Cloaked } |
+        Sort-Object { ($_.Right - $_.Left) * ($_.Bottom - $_.Top) } -Descending | Select-Object -First 1
+    if (-not $gameWin) { $Notes.Add('FiveM nu ruleaza: verificarea overlay-urilor peste joc este limitata. Pentru rezultat complet porneste FiveM (intra pe server) si ruleaza din nou.') }
+
+    $WS_EX_TOPMOST = 0x8; $WS_EX_TRANSPARENT = 0x20; $WS_EX_LAYERED = 0x80000; $WS_EX_NOACTIVATE = 0x8000000
+    foreach ($w in $wins) {
+        if ($w.Cloaked) { continue }
+        $pid0 = [int]$w.Pid
+        if ($FiveMPids -contains $pid0) { continue }
+        $proc = $ProcById[$pid0]
+        $pname = if ($proc) { $proc.Name } else { "PID $pid0" }
+        $ppath = if ($proc) { $proc.ExecutablePath } else { '' }
+        $title = $w.Title; if ($title.Length -gt 60) { $title = $title.Substring(0, 60) + '...' }
+        $exHex = '0x{0:X}' -f [long]$w.ExStyle
+        $ev = "proces=$pname | clasa=$($w.ClassName) | titlu=$title | exstyle=$exHex | cale=$ppath"
+
+        # (a) windows excluded from screen capture: invisible in OBS / Discord / screenshots
+        $isScriptHost = $ScriptHosts -contains $pname.ToLowerInvariant()
+        if ($w.Affinity -ne 0) {
+            $sig = Get-Signer $ppath
+            $sev = if ((Test-TrustedSigner $sig) -and -not $isScriptHost) { 'MEDIUM' } else { 'HIGH' }
+            $mode = if ($w.Affinity -eq 0x11) { 'WDA_EXCLUDEFROMCAPTURE' } else { 'WDA_MONITOR' }
+            Add-Finding $sev 'Overlay' "Fereastra ascunsa de capturi (stream-proof): $pname" "$mode - fereastra apare pe monitor dar NU in OBS/Discord/screenshot. Semnatura: $($sig.Status) $($sig.Signer)" $ev
+        }
+
+        $ex = [long]$w.ExStyle
+        $isOverlay = (($ex -band $WS_EX_TOPMOST) -ne 0) -and (($ex -band $WS_EX_LAYERED) -ne 0) -and (($ex -band $WS_EX_TRANSPARENT) -ne 0)
+        if (-not $isOverlay) { continue }
+        $covers = $false
+        if ($gameWin) {
+            $ix = [Math]::Max(0, [Math]::Min($w.Right, $gameWin.Right) - [Math]::Max($w.Left, $gameWin.Left))
+            $iy = [Math]::Max(0, [Math]::Min($w.Bottom, $gameWin.Bottom) - [Math]::Max($w.Top, $gameWin.Top))
+            $gArea = [double](($gameWin.Right - $gameWin.Left) * ($gameWin.Bottom - $gameWin.Top))
+            if ($gArea -gt 0) { $covers = (($ix * $iy) / $gArea) -ge 0.5 }
+        }
+        $sig = Get-Signer $ppath
+        $isHost = $false
+        foreach ($h in $OverlayHosts) { if ($pname -like "$h*") { $isHost = $true } }
+        if ($isScriptHost -or -not (Test-TrustedSigner $sig)) {
+            $sev = if ($covers -or $isScriptHost) { 'HIGH' } else { 'MEDIUM' }
+            Add-Finding $sev 'Overlay' "Overlay transparent click-through de la program nesemnat/necunoscut: $pname" ("Fereastra topmost+layered+transparent (tipic ESP/meniu extern). Acopera FiveM: {0}. Semnatura: {1} {2}" -f $covers, $sig.Status, $sig.Signer) $ev
+        } elseif ($covers -and $isHost) {
+            Add-Finding LOW 'Overlay' "Overlay legit peste joc: $pname" 'Overlay-ul unei aplicatii semnate acopera FiveM. Normal daca userul foloseste overlay-ul; daca nu, cere-i sa inchida aplicatia si verifica daca dispare ceva de pe ecran (hijack).' $ev
+        } elseif ($covers) {
+            Add-Finding MEDIUM 'Overlay' "Overlay peste joc de la aplicatie semnata (nu e overlay cunoscut): $pname" 'Verificare manuala recomandata.' $ev
+        }
+    }
+}
+
+# ============================================================================
+#  4b. HANDLES TO THE GAME - an external cheat must open FiveM with memory rights
+# ============================================================================
+Invoke-Section 'Programe cu acces la memoria FiveM (cheat-uri externe)' {
+    $targets = @($FiveMPids) + @($DevHandleTarget)
+    $targets = @($targets | Where-Object { $_ } | Select-Object -Unique)
+    if ($targets.Count -eq 0) { $Notes.Add('FiveM nu ruleaza: nu se pot verifica programele externe care citesc memoria jocului.'); return }
+    $hits = [ReignPcCheck.Native]::FindHandlesTo([int[]]$targets)
+    $seen = @{}
+    $trustedOwners = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($h in $hits) {
+        $parts = $h.Split('|'); $owner = [int]$parts[0]; $acc = [uint32]$parts[2]
+        if ($targets -contains $owner) { continue }
+        $op = $ProcById[$owner]
+        $oname = if ($op) { $op.Name } else { "PID $owner" }
+        $opath = if ($op -and $op.ExecutablePath) { $op.ExecutablePath } else { [string][ReignPcCheck.Native]::GetProcessPath($owner) }
+        # FiveM's own launcher / helper processes
+        if ($oname -match '(?i)^FiveM' -and $opath -match '(?i)\\FiveM\.app\\|\\FiveM\\') { continue }
+        # core Windows processes, only when they really live in the Windows folder
+        if ($oname -in 'csrss.exe', 'lsass.exe', 'svchost.exe', 'wininit.exe', 'services.exe', 'smss.exe', 'WmiPrvSE.exe', 'audiodg.exe' -and $opath -match '(?i)^[a-z]:\\windows\\') { continue }
+        $memRights = (($acc -band 0x3A) -ne 0) -or (($acc -band 0x1F0FFF) -eq 0x1F0FFF)
+        if (-not $memRights) { continue }
+        if ($seen.ContainsKey($owner)) { continue }; $seen[$owner] = 1
+        $rights = @()
+        if ($acc -band 0x10) { $rights += 'CITIRE memorie' }
+        if ($acc -band 0x20) { $rights += 'SCRIERE memorie' }
+        if ($acc -band 0x08) { $rights += 'VM_OPERATION' }
+        if ($acc -band 0x02) { $rights += 'CREATE_THREAD (injectie)' }
+        $sig = Get-Signer $opath
+        $isScript = $oname -and ($ScriptHosts -contains $oname.ToLowerInvariant())
+        if ((Test-TrustedSigner $sig) -and -not $isScript) { [void]$trustedOwners.Add("$oname ($($sig.Signer))"); continue }
+        $sev = if (-not $opath -or $sig.Status -ne 'Valid' -or $isScript -or ($acc -band 0x20) -or (Find-Keyword "$oname $opath")) { 'HIGH' } else { 'MEDIUM' }
+        Add-Finding $sev 'Extern' "Program cu acces la memoria FiveM: $oname (PID $owner)" ("Tine un handle deschis catre joc cu drepturi: {0}. Asa functioneaza un cheat extern (ESP/aimbot citit direct din memorie). Semnatura: {1} {2}" -f ($rights -join ', '), $sig.Status, $sig.Signer) ("{0} | access=0x{1:X}" -f $opath, $acc)
+    }
+    if ($trustedOwners.Count -gt 0) {
+        Add-Finding INFO 'Extern' 'Aplicatii semnate cu handle catre FiveM' 'Normal pentru antivirus, Discord, Steam, NVIDIA, overlay-uri.' (($trustedOwners | Sort-Object) -join "`n")
+    }
+}
+
+# ============================================================================
+#  5. MODULES injected into FiveM and into legit overlay / recording apps
+# ============================================================================
+Invoke-Section 'DLL-uri injectate (FiveM, NVIDIA, Medal, OBS, Discord, Steam)' {
+    $targets = @()
+    foreach ($p in $ProcById.Values) {
+        $n = $p.Name -replace '\.exe$', ''
+        $isHost = $false
+        foreach ($h in $OverlayHosts) { if ($n -like "$h*") { $isHost = $true } }
+        if ($FiveMPids -contains [int]$p.ProcessId) { $targets += [pscustomobject]@{ P = $p; Kind = 'FiveM' } }
+        elseif ($isHost) { $targets += [pscustomobject]@{ P = $p; Kind = 'Overlay' } }
+    }
+    $gtaDir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Rockstar Games\Grand Theft Auto V' -Name InstallFolder -ErrorAction SilentlyContinue).InstallFolder
+    foreach ($t in $targets) {
+        $p = $t.P
+        $exe = $p.ExecutablePath
+        if (-not $exe) { continue }
+        $roots = @((Split-Path $exe -Parent))
+        if ($exe -match '(?i)^(.*\\FiveM\.app)\\') { $roots += $Matches[1] }
+        if ($exe -match '(?i)^(.*\\(NVIDIA Corporation|Medal|obs-studio|Discord[^\\]*|Steam|Overwolf))\\') { $roots += $Matches[1] }
+        if ($t.Kind -eq 'FiveM' -and $gtaDir) { $roots += $gtaDir.TrimEnd('\') }
+        if ($t.Kind -eq 'FiveM' -and $NoGameMemory) { continue }
+
+        # ntdll keeps the last unloaded DLLs of every process: catches a cheat injected and then
+        # unloaded (ejected) before the check, even if its file was deleted.
+        $ul = [ReignPcCheck.Native]::GetUnloadedModules([int]$p.ProcessId)
+        foreach ($u in @($ul)) {
+            if (-not $u) { continue }
+            $un = $u.Split('|')[0]
+            $kw = Find-Keyword $un
+            if ($kw) {
+                Add-Finding HIGH 'Unload' "DLL suspect incarcat si DESCARCAT din $($p.Name): $un" "Potrivire '$($kw.Word)'. Urma ramasa in lista de unload a procesului." $un
+            } elseif ($t.Kind -eq 'FiveM' -and -not (Test-KnownDllName $un $roots)) {
+                Add-Finding HIGH 'Unload' "DLL necunoscut incarcat si descarcat din $($p.Name): $un" 'DLL-ul nu exista in Windows si nici in folderul aplicatiei: a fost injectat, apoi scos (unload) si probabil sters inainte de verificare.' $un
+            }
+        }
+
+        try { $mods = (Get-Process -Id $p.ProcessId -ErrorAction Stop).Modules } catch {
+            $Notes.Add("Nu s-au putut citi modulele pentru $($p.Name) (proces protejat).")
+            continue
+        }
+        foreach ($m in $mods) {
+            $f = $m.FileName
+            if (-not $f) { continue }
+            if ($f -match '(?i)^[a-z]:\\windows\\') { continue }
+            $inRoot = $false
+            foreach ($r in $roots) { if ($f.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $inRoot = $true } }
+            $kw = Find-Keyword $f
+            $sig = Get-Signer $f
+            if ($kw) {
+                Add-Finding HIGH 'Injectie' "DLL suspect in $($p.Name): $($m.ModuleName)" "Potrivire '$($kw.Word)'." $f
+            } elseif (-not $inRoot -and $sig.Status -ne 'Valid') {
+                $why = if ($t.Kind -eq 'FiveM') { 'DLL nesemnat incarcat in procesul jocului din afara folderului FiveM/GTA.' } else { 'DLL nesemnat incarcat intr-o aplicatie legit de overlay/inregistrare: metoda tipica de hijack al overlay-ului (desenare ESP prin NVIDIA/Medal/OBS/Discord).' }
+                Add-Finding HIGH 'Injectie' "DLL nesemnat in $($p.Name): $($m.ModuleName)" $why "$f | semnatura: $($sig.Status)"
+            } elseif (-not $inRoot -and -not (Test-TrustedSigner $sig) -and $t.Kind -eq 'FiveM') {
+                Add-Finding LOW 'Injectie' "DLL semnat de terti in FiveM: $($m.ModuleName)" "Semnat de: $($sig.Signer). De obicei overlay-uri (RTSS, etc.)." $f
+            }
+        }
+    }
+}
+
+# ============================================================================
+#  6. FiveM / GTA install (plugins, proxy DLLs, mods)
+# ============================================================================
+Invoke-Section 'Instalare FiveM (plugins, DLL proxy, mods)' {
+    $candidates = @((Join-Path $env:LOCALAPPDATA 'FiveM\FiveM.app'))
+    if ($DevFiveMApp) { $candidates += $DevFiveMApp }   # test fixture only
+    foreach ($d in $FixedDrives) { $candidates += (Join-Path $d.DeviceID 'FiveM\FiveM.app') }
+    foreach ($p in $ProcById.Values) { if ($p.ExecutablePath -match '(?i)^(.*\\FiveM\.app)\\') { $candidates += $Matches[1] } }
+    $apps = @($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique)
+    if (-not $apps) { $Notes.Add('Folderul FiveM.app nu a fost gasit.') }
+    $script:FiveMApps = $apps
+    # CitizenFX logs: only lines that name a known cheat are reported (no server names, no chat)
+    foreach ($app in $apps) {
+        $logDir = Join-Path $app 'logs'
+        if (-not (Test-Path -LiteralPath $logDir)) { continue }
+        $logs = Get-ChildItem -LiteralPath $logDir -Filter '*.log' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $Since }
+        $hitLines = @($logs | Select-String -Pattern $RxCheat -ErrorAction SilentlyContinue | Select-Object -First 10)
+        foreach ($l in $hitLines) {
+            $line = $l.Line.Trim(); if ($line.Length -gt 200) { $line = $line.Substring(0, 200) + '...' }
+            Add-Finding MEDIUM 'FiveM' "Nume de cheat in logurile FiveM ($($l.Filename))" 'Linie din CitizenFX log care contine un nume de cheat (de verificat contextul).' $line
+        }
+    }
+    $proxyNames = @('dinput8.dll', 'dxgi.dll', 'd3d11.dll', 'd3d9.dll', 'version.dll', 'winmm.dll', 'xinput1_3.dll', 'xinput1_4.dll', 'dsound.dll', 'winhttp.dll', 'opengl32.dll')
+    foreach ($app in $apps) {
+        $plugins = Join-Path $app 'plugins'
+        if (Test-Path -LiteralPath $plugins) {
+            Get-ChildItem -LiteralPath $plugins -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(dll|asi|lua)$' } | ForEach-Object {
+                Add-Finding HIGH 'FiveM' "Fisier in FiveM.app\plugins: $($_.Name)" 'Folderul plugins incarca DLL/ASI in joc (ReShade e singurul uz legit frecvent).' $_.FullName $_.LastWriteTime
+            }
+        }
+        $mods = Join-Path $app 'mods'
+        if (Test-Path -LiteralPath $mods) {
+            $mf = @(Get-ChildItem -LiteralPath $mods -Recurse -File -ErrorAction SilentlyContinue)
+            if ($mf.Count -gt 0) { Add-Finding MEDIUM 'FiveM' "Folder mods contine $($mf.Count) fisiere" 'Mod-uri client (pot fi vizuale, dar si avantaje: no-fog, texturi transparente).' (($mf | Select-Object -First 15 | ForEach-Object Name) -join ', ') }
+        }
+        foreach ($pn in $proxyNames) {
+            $f = Join-Path $app $pn
+            if (Test-Path -LiteralPath $f) {
+                $sig = Get-Signer $f
+                if ($sig.Status -ne 'Valid' -or $sig.Signer -notmatch 'Microsoft') { Add-Finding HIGH 'FiveM' "DLL proxy in FiveM.app: $pn" "DLL cu nume de sistem langa FiveM (metoda de injectie). Semnatura: $($sig.Status) $($sig.Signer)" $f (Get-Item -LiteralPath $f).LastWriteTime }
+            }
+        }
+        Get-ChildItem -LiteralPath $app -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(asi|lua)$' -or (Find-Keyword $_.Name) } | ForEach-Object {
+            Add-Finding HIGH 'FiveM' "Fisier suspect in FiveM.app: $($_.Name)" '' $_.FullName $_.LastWriteTime
+        }
+    }
+    $gtaDir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Rockstar Games\Grand Theft Auto V' -Name InstallFolder -ErrorAction SilentlyContinue).InstallFolder
+    if ($gtaDir -and (Test-Path -LiteralPath $gtaDir)) {
+        Get-ChildItem -LiteralPath $gtaDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -eq '.asi' -or $_.Name -match '(?i)^(dinput8|ScriptHookV|ScriptHookVDotNet\d?)\.dll$' -or (Find-Keyword $_.Name) } | ForEach-Object {
+            Add-Finding INFO 'GTA' "Mod single-player in folderul GTA: $($_.Name)" 'FiveM nu incarca de obicei aceste fisiere; context pentru staff.' $_.FullName $_.LastWriteTime
+        }
+    }
+}
+
+# ============================================================================
+#  6a. FiveM SESSIONS + GAME INTEGRITY
+#      When was the game played, what started while it ran, and which game
+#      files were changed (especially while playing).
+# ============================================================================
+Invoke-Section 'Sesiuni FiveM, procese pornite in timpul jocului, integritatea fisierelor jocului' {
+    # GTA folder: registry (Rockstar launcher) or FiveM's own CitizenFX.ini (Steam / Epic installs)
+    if (-not $script:GtaDir) {
+        foreach ($app in $FiveMApps) {
+            $ini = Join-Path $app 'CitizenFX.ini'
+            if (Test-Path -LiteralPath $ini) {
+                $line = (Get-Content -LiteralPath $ini -ErrorAction SilentlyContinue) -match '^IVPath=' | Select-Object -First 1
+                if ($line) { $p = ($line -replace '^IVPath=', '').Trim().TrimEnd('\'); if (Test-Path -LiteralPath $p) { $script:GtaDir = $p } }
+            }
+        }
+    }
+
+    # ---- sessions from CitizenFX logs: file name = start (UTC), last write = end ----
+    $logStarts = @()
+    foreach ($app in $FiveMApps) {
+        Get-ChildItem -LiteralPath (Join-Path $app 'logs') -Filter 'CitizenFX_log_*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $start = $_.CreationTime
+            if ($_.Name -match 'CitizenFX_log_(\d{4}-\d{2}-\d{2}T\d{6})') {
+                try { $start = [datetime]::ParseExact($Matches[1], 'yyyy-MM-ddTHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal,AdjustToUniversal').ToLocalTime() } catch { }
+            }
+            $logStarts += $start
+            if ($_.LastWriteTime -ge $Since) { $FiveMSessions.Add([pscustomobject]@{ Start = $start; End = $_.LastWriteTime; Source = 'CitizenFX log' }) }
+        }
+    }
+    # ---- the session running right now ----
+    $live = @($ProcById.Values | Where-Object { $_.Name -match '(?i)^FiveM(_.*)?\.exe$' -and $_.Started } | Sort-Object Started | Select-Object -First 1)
+    if ($live) {
+        $ls = $live[0].Started
+        $cur = $FiveMSessions | Where-Object { [Math]::Abs(($_.Start - $ls).TotalMinutes) -le 3 } | Select-Object -First 1
+        if ($cur) { $cur.End = Get-Date; $cur.Source = 'CitizenFX log + proces activ' }
+        else { $FiveMSessions.Add([pscustomobject]@{ Start = $ls; End = (Get-Date); Source = 'proces activ' }) }
+    }
+    $script:FiveMLogStarts = $logStarts
+    $played = ($FiveMSessions | ForEach-Object { ($_.End - $_.Start).TotalHours } | Measure-Object -Sum).Sum
+    Add-Finding INFO 'FiveM' 'Sesiuni FiveM reconstituite' ("{0} sesiuni in ultimele {1} zile ({2:N1} ore de joc). Executiile sunt plasate fata de ele: inainte / in timpul / dupa joc." -f $FiveMSessions.Count, $LookbackDays, $played) (($FiveMSessions | Sort-Object Start -Descending | Select-Object -First 12 | ForEach-Object { '{0:yyyy-MM-dd HH:mm} - {1:HH:mm} ({2})' -f $_.Start, $_.End, $_.Source }) -join "`n")
+
+    # ---- programs running NOW that started during the current session (or just before it) ----
+    $curSession = $FiveMSessions | Where-Object { $_.Source -match 'proces activ' } | Select-Object -First 1
+    if ($curSession) {
+        # own process chain (PC Check, its console host and launcher) is excluded
+        $self = New-Object System.Collections.Generic.HashSet[int]
+        $cp = $PID; for ($i = 0; $i -lt 6 -and $cp -gt 4; $i++) { [void]$self.Add($cp); $pp = $ProcById[$cp]; if (-not $pp) { break }; $cp = $pp.ParentId }
+        foreach ($p in $ProcById.Values) {
+            if (-not $p.Started -or $self.Contains($p.ProcessId) -or $p.ParentId -eq $PID) { continue }   # PC Check itself and its own helpers
+            $path = $p.ExecutablePath
+            if (-not $path -or -not (Test-UserWritablePath $path) -or (Test-GamePath $path)) { continue }
+            $mins = ($p.Started - $curSession.Start).TotalMinutes
+            if ($mins -lt -15) { continue }
+            $sig = Get-Signer $path
+            if ($sig.Status -eq 'Valid') { continue }
+            $rel = if ($mins -ge 0) { 'pornit la {0:N0} min DUPA FiveM' -f $mins } else { 'pornit cu {0:N0} min INAINTE de FiveM' -f (-$mins) }
+            $kw = Find-Keyword "$path"
+            $sev = if ($kw -and $kw.Severity -eq 'HIGH') { 'HIGH' } else { 'MEDIUM' }
+            Add-Finding $sev 'Proces' "Program nesemnat activ in sesiunea FiveM curenta: $($p.Name)" "Ruleaza acum, $rel, dintr-o locatie a userului, fara semnatura de incredere ($($sig.Status) $($sig.Signer)). Un cheat extern/loader porneste de obicei imediat inainte sau dupa joc." "$path | PID $($p.ProcessId) | pornit $('{0:yyyy-MM-dd HH:mm:ss}' -f $p.Started)" $p.Started
+        }
+    }
+
+    # ---- renamed / extra folders in FiveM.app that contain code ----
+    $known = 'bin', 'citizen', 'crashes', 'data', 'logs', 'plugins', 'mods', 'cache', 'nui-storage'
+    foreach ($app in $FiveMApps) {
+        Get-ChildItem -LiteralPath $app -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $known -notcontains $_.Name.ToLowerInvariant() } | ForEach-Object {
+            $files = @(Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+            $code = @($files | Where-Object { $_.Extension -match '(?i)^\.(dll|asi|lua|exe)$' })
+            $rpf = @($files | Where-Object { $_.Extension -eq '.rpf' })
+            $isReshade = ($files | Where-Object { $_.Extension -match '(?i)^\.fxh?$' }).Count -gt 5 -and -not ($code | Where-Object { $_.Name -notmatch '(?i)^(dxgi|d3d11|d3d9|opengl32|reshade\d*)\.dll$' })
+            $last = ($files | Measure-Object LastWriteTime -Maximum).Maximum
+            if ($code.Count -gt 0 -and -not $isReshade) {
+                Add-Finding MEDIUM 'FiveM' "Folder redenumit/extra cu cod in FiveM.app: $($_.Name)" "Contine $($code.Count) fisiere executabile/DLL/ASI/Lua. Redenumirea folderului plugins/mods inainte de check si inapoi dupa este o metoda de ascundere; FiveM incarca doar 'plugins' si 'mods'." (($code | Select-Object -First 10 | ForEach-Object Name) -join ', ') $last
+            } elseif ($isReshade) {
+                Add-Finding LOW 'FiveM' "ReShade dezactivat prin redenumire: $($_.Name)" 'Folder cu shadere ReShade (.fx) si dxgi.dll, scos din plugins (nu este incarcat). De verificat daca serverul permite ReShade; daca folderul revine in plugins, se incarca in joc.' (($code | ForEach-Object Name) -join ', ') $last
+            } elseif ($rpf.Count -gt 0) {
+                Add-Finding LOW 'FiveM' "Mod-uri dezactivate prin redenumire: $($_.Name)" "$($rpf.Count) arhive .rpf scoase din 'mods' (nu sunt incarcate acum)." (($rpf | Select-Object -First 10 | ForEach-Object Name) -join ', ') $last
+            }
+        }
+    }
+
+    # ---- game files changed recently; changes WHILE playing are the strongest signal ----
+    # Updates change many files at once (clusters are ignored); a lone changed file is not an update.
+    $roots = @()
+    # FiveM.app: only the game's own code (root files, bin, citizen); plugins/mods/renamed folders are reported above
+    foreach ($app in $FiveMApps) { $roots += [pscustomobject]@{ Dir = $app; Label = 'FiveM.app'; Include = ('(?i)^' + [regex]::Escape($app) + '\\((bin|citizen)\\.*|[^\\]+)$'); Skip = '(?i)\\(CitizenFX|desktop)\.ini$|\\thumbs\.db$|\.(log|dmp|png|jpg)$' } }
+    if ($GtaDir) { $roots += [pscustomobject]@{ Dir = $GtaDir; Label = 'GTA V'; Include = '.'; Skip = '(?i)\\(Installers|Redistributables|_CommonRedist|ReadMe)(\\|$)|\.(log|txt)$' } }
+    foreach ($r in $roots) {
+        $changed = @(Get-ChildItem -LiteralPath $r.Dir -Recurse -Depth 4 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $Since -and $_.FullName -match $r.Include -and $_.FullName -notmatch $r.Skip })
+        if ($changed.Count -eq 0) { continue }
+        $buckets = $changed | Group-Object { $_.LastWriteTime.ToString('yyyyMMddHH') + [string][int]($_.LastWriteTime.Minute / 10) }
+        $single = @($buckets | Where-Object { $_.Count -lt 15 } | ForEach-Object { $_.Group })
+        $updates = @($buckets | Where-Object { $_.Count -ge 15 })
+        if ($updates.Count -gt 0) { Add-Finding INFO 'FiveM' "Update-uri $($r.Label) detectate" ("{0} grupuri de fisiere modificate simultan (update al jocului / launcher-ului), ignorate." -f $updates.Count) }
+        foreach ($fi in $single) {
+            $isCode = $fi.Extension -match '(?i)^\.(dll|asi|exe|lua|rpf|ytd|meta|dat|ini|xml)$'
+            if (-not $isCode) { continue }
+            $rel = Get-SessionRelation @($fi.LastWriteTime)
+            $created = $fi.CreationTime -ge $Since
+            $what = if ($created) { 'adaugat' } else { 'modificat' }
+            $sev = if ($rel -and $rel.Kind -eq 'during' -and $fi.Extension -match '(?i)^\.(dll|asi|exe|lua)$') { 'HIGH' } elseif ($rel -and $rel.Kind -eq 'during') { 'MEDIUM' } elseif ($fi.Extension -match '(?i)^\.(dll|asi|exe|lua)$') { 'MEDIUM' } else { 'LOW' }
+            $sig = if ($fi.Extension -match '(?i)^\.(dll|exe|asi)$') { Get-Signer $fi.FullName } else { $null }
+            $sigTxt = if ($sig) { " Semnatura: $($sig.Status) $($sig.Signer)." } else { '' }
+            if ($sig -and (Test-TrustedSigner $sig) -and $sev -ne 'HIGH') { $sev = 'LOW' }
+            $relTxt = if ($rel) { " Fisier $what $($rel.Text -replace '^rulat ', '')." } else { '' }
+            Add-Finding $sev $(if ($r.Label -eq 'GTA V') { 'GTA' } else { 'FiveM' }) "Fisier $what in $($r.Label): $($fi.Name)" ("Fisier al jocului {0} in perioada verificata, separat de update-uri.{1}{2}" -f $what, $relTxt, $sigTxt) $fi.FullName $fi.LastWriteTime
+        }
+    }
+}
+
+# ============================================================================
+#  6b. CRASH DUMPS + WINDOWS ERROR REPORTING - modules present when the game crashed
+#      (cheats crash the game often; the dump keeps the DLL name after deletion)
+# ============================================================================
+function Get-ForeignModuleSeverity([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    $p = $Path -replace '^\\\\\?\\', ''
+    if ($p -match '(?i)\\(WINDOWS|PROGRAM FILES|PROGRAM FILES \(X86\)|FIVEM\.APP)\\') { return $null }
+    if ($GtaDir -and $p.StartsWith($GtaDir, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $leaf = Split-Path $p -Leaf
+    if ($leaf -match $KnownHookDlls) { return $null }
+    if (Find-Keyword $p) { return 'HIGH' }
+    if ($p -notmatch '(?i)\.(dll|asi)$') { return $null }
+    if (Test-Path -LiteralPath $p) {
+        if (Test-TrustedSigner (Get-Signer $p)) { return $null }
+        return 'MEDIUM'
+    }
+    'HIGH'   # foreign DLL that no longer exists on disk
+}
+
+Invoke-Section 'Crash-uri FiveM si rapoarte WER (DLL-uri prezente la crash)' {
+    $cutoff = $CheckStart.AddDays( - [Math]::Max($LookbackDays, 30))
+    foreach ($app in $FiveMApps) {
+        $cd = Join-Path $app 'crashes'
+        if (-not (Test-Path -LiteralPath $cd)) { continue }
+        $dumps = Get-ChildItem -LiteralPath $cd -Filter '*.dmp' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff } | Sort-Object LastWriteTime -Descending | Select-Object -First 25
+        foreach ($dmp in $dumps) {
+            try { $mods = [ReignPcCheck.Native]::MinidumpModules($dmp.FullName) } catch { continue }
+            foreach ($m in $mods) {
+                $sev = Get-ForeignModuleSeverity $m
+                if ($sev) {
+                    $state = if (Test-Path -LiteralPath $m) { 'exista' } else { 'STERS' }
+                    Add-Finding $sev 'Crash' "DLL strain in crash dump FiveM: $(Split-Path $m -Leaf)" "Era incarcat in joc la crash ($($dmp.Name)); fisierul $state." $m $dmp.LastWriteTime
+                }
+            }
+        }
+    }
+    $werDirs = @("$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue",
+        "$env:LOCALAPPDATA\Microsoft\Windows\WER\ReportArchive", "$env:LOCALAPPDATA\Microsoft\Windows\WER\ReportQueue")
+    foreach ($wd in $werDirs) {
+        if (-not (Test-Path -LiteralPath $wd)) { continue }
+        $reports = Get-ChildItem -LiteralPath $wd -Filter 'Report.wer' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $cutoff }
+        foreach ($r in $reports) {
+            try { $txt = [IO.File]::ReadAllText($r.FullName) } catch { continue }
+            $appPath = if ($txt -match '(?m)^AppPath=(.+)$') { $Matches[1].Trim() } else { '' }
+            if (-not $appPath) { continue }
+            Add-ExecTrace $appPath 'WER' $r.LastWriteTime
+            if ($appPath -match '(?i)\\FiveM|GTA5\.exe$|GTAProcess') {
+                foreach ($mm in [regex]::Matches($txt, '(?m)^LoadedModule\[\d+\]=(.+)$')) {
+                    $m = $mm.Groups[1].Value.Trim()
+                    $sev = Get-ForeignModuleSeverity $m
+                    if ($sev) { Add-Finding $sev 'Crash' "DLL strain in raport de crash FiveM (WER): $(Split-Path $m -Leaf)" 'Windows Error Reporting a salvat lista de module de la crash-ul jocului.' $m $r.LastWriteTime }
+                }
+            }
+        }
+    }
+}
+
+# ============================================================================
+#  7. EXECUTION HISTORY - BAM (runs + deleted executables)
+# ============================================================================
+Invoke-Section 'Istoric executie BAM (programe rulate si sterse)' {
+    $root = 'HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings'
+    if (-not (Test-Path $root)) { $root = 'HKLM:\SYSTEM\CurrentControlSet\Services\bam\UserSettings' }
+    if (-not (Test-Path $root)) { $Notes.Add('BAM indisponibil pe acest sistem.'); return }
+    $count = 0
+    try { $sidKeys = @(Get-ChildItem $root -ErrorAction Stop) } catch {
+        $Notes.Add('BAM nu poate fi citit (necesita Administrator).'); return
+    }
+    foreach ($sidKey in $sidKeys) {
+        $props = Get-ItemProperty -LiteralPath $sidKey.PSPath -ErrorAction SilentlyContinue
+        if (-not $props) { continue }
+        foreach ($prop in $props.PSObject.Properties) {
+            if ($prop.Name -notmatch '^\\Device\\') { continue }
+            $bytes = $prop.Value -as [byte[]]
+            if (-not $bytes -or $bytes.Length -lt 8) { continue }
+            $ft = [BitConverter]::ToInt64($bytes, 0)
+            if ($ft -lt $SinceFt) { continue }
+            $when = [DateTime]::FromFileTime($ft)
+            $path = Convert-DevicePath $prop.Name
+            $count++
+            Add-ExecTrace $path 'BAM' $when
+        }
+    }
+    Add-Finding INFO 'Executie' 'BAM analizat' "$count executii in ultimele $LookbackDays zile."
+}
+
+# ============================================================================
+#  8. PREFETCH (runs, loaded files, deleted executables, cleared prefetch)
+# ============================================================================
+Invoke-Section 'Prefetch (executii, fisiere incarcate, prefetch golit)' {
+    $dir = Join-Path $env:SystemRoot 'Prefetch'
+    try { $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.pf' -File -ErrorAction Stop) } catch {
+        $Notes.Add('Prefetch nu poate fi citit (necesita Administrator).'); return
+    }
+    $script:PrefetchCount = $files.Count
+    if ($files.Count -eq 0) { Add-Finding HIGH 'Anti-forensic' 'Folderul Prefetch este gol' 'Prefetch a fost sters sau dezactivat.'; return }
+    $oldest = ($files | Sort-Object LastWriteTime | Select-Object -First 1).LastWriteTime
+    if ($files.Count -lt 40) { Add-Finding MEDIUM 'Anti-forensic' "Prefetch foarte mic ($($files.Count) fisiere)" 'Un sistem folosit normal are sute de intrari. Posibil golit.' '' $oldest }
+    if ($BootTime -and ((Get-Date) - $oldest).TotalDays -lt 1 -and ((Get-Date) - $BootTime).TotalDays -lt 30) {
+        Add-Finding MEDIUM 'Anti-forensic' 'Prefetch incepe de azi' 'Cea mai veche intrare are sub 24h: probabil golit recent.' '' $oldest
+    }
+    $parsed = 0
+    foreach ($f in $files) {
+        if ($f.LastWriteTime -lt $Since) { continue }
+        $pi = [ReignPcCheck.Native]::ParsePrefetch($f.FullName)
+        if ($pi.Error) { continue }
+        $parsed++
+        $last = $f.LastWriteTime
+        if ($pi.RunTimes.Count -gt 0) { $last = [DateTime]::FromFileTime(($pi.RunTimes | Measure-Object -Maximum).Maximum) }
+        # ExeName in the .pf header is truncated to 29 chars, so fall back to a prefix match
+        $exePath = $pi.Files | Where-Object { $_ -match ('\\' + [regex]::Escape($pi.ExeName) + '$') } | Select-Object -First 1
+        if (-not $exePath) {
+            $exePath = $pi.Files | Where-Object { $_ -match '(?i)\.exe$' -and (Split-Path $_ -Leaf).StartsWith($pi.ExeName, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        }
+        $realPath = if ($exePath) { Convert-DevicePath $exePath } else { $pi.ExeName }
+        Add-ExecTrace $realPath 'Prefetch' $last
+        # every one of the last 8 run times: needed to place runs against FiveM sessions
+        foreach ($rt in $pi.RunTimes) { if ($rt -gt 0) { Add-ExecTrace $realPath 'Prefetch' ([DateTime]::FromFileTime($rt)) } }
+        if ($pi.ExeName -match '(?i)^FIVEM_.*GTAPROCESS\.EXE$') { foreach ($rt in $pi.RunTimes) { if ($rt -gt 0) { $FiveMGameStarts.Add([DateTime]::FromFileTime($rt)) } } }
+        # Files loaded by ANY process: a cheat DLL/driver name shows up here even after deletion
+        foreach ($lf in $pi.Files) {
+            if ($lf -match '(?i)\.(dll|sys|asi|lua|ahk)$') {
+                $k2 = Find-Keyword (Split-Path $lf -Leaf)
+                if ($k2) { Add-Finding $k2.Severity 'Executie' "$($pi.ExeName) a incarcat un fisier suspect" "Potrivire '$($k2.Word)' ($($k2.Kind)), conform Prefetch." (Convert-DevicePath $lf) $last }
+            }
+        }
+        # FiveM / GTA process that loaded DLLs from outside the game, Windows and Program Files
+        if ($pi.ExeName -match '(?i)^FIVEM_|^GTA5\.EXE') {
+            foreach ($lf in $pi.Files) {
+                if ($lf -notmatch '(?i)\.(dll|asi)$') { continue }
+                $lp = Convert-DevicePath $lf
+                if ($lp -match '(?i)\\(WINDOWS|PROGRAM FILES|PROGRAM FILES \(X86\)|PROGRAMDATA\\NVIDIA|FIVEM\.APP|GRAND THEFT AUTO V|GTAV|STEAMAPPS|EPIC GAMES|ROCKSTAR GAMES)\\') { continue }
+                if ($GtaDir -and $lp.StartsWith($GtaDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $exists = Test-Path -LiteralPath $lp
+                if ($exists -and (Test-TrustedSigner (Get-Signer $lp))) { continue }   # Discord/Medal/RTSS hooks etc.
+                $sev = if ($lp -match '(?i)\\USERS\\[^\\]+\\(DOWNLOADS|DESKTOP|DOCUMENTS|APPDATA\\LOCAL\\TEMP)\\' -or -not $exists) { 'HIGH' } else { 'MEDIUM' }
+                $state = if ($exists) { 'exista' } else { 'STERS' }
+                Add-Finding $sev 'Injectie' "FiveM a incarcat un DLL din afara jocului: $(Split-Path $lp -Leaf)" "Prefetch-ul procesului de joc ($($pi.ExeName)) contine DLL-ul; fisierul $state." $lp $last
+            }
+        }
+    }
+    Add-Finding INFO 'Executie' 'Prefetch analizat' "$($files.Count) fisiere .pf, $parsed din ultimele $LookbackDays zile analizate."
+}
+
+# ============================================================================
+#  8b. MORE EXECUTION ARTIFACTS (each one survives deleting the file)
+# ============================================================================
+function Convert-Rot13([string]$s) {
+    $sb = New-Object System.Text.StringBuilder $s.Length
+    foreach ($c in $s.ToCharArray()) {
+        if ($c -cmatch '[a-m]' -or $c -cmatch '[A-M]') { [void]$sb.Append([char]([int]$c + 13)) }
+        elseif ($c -cmatch '[n-z]' -or $c -cmatch '[N-Z]') { [void]$sb.Append([char]([int]$c - 13)) }
+        else { [void]$sb.Append($c) }
+    }
+    $sb.ToString()
+}
+
+Invoke-Section 'Alte urme de executie (PCA, UserAssist, MuiCache, AppCompat, ShimCache)' {
+    # PCA - Program Compatibility Assistant (Windows 11 22H2+): programs started from Explorer, UTC time
+    $pcaDir = Join-Path $env:SystemRoot 'appcompat\pca'
+    foreach ($pf in 'PcaAppLaunchDic.txt', 'PcaGeneralDb0.txt', 'PcaGeneralDb1.txt') {
+        $fp = Join-Path $pcaDir $pf
+        if (-not (Test-Path -LiteralPath $fp)) { continue }
+        try { $bytes = [IO.File]::ReadAllBytes($fp) } catch { $Notes.Add("PCA $pf nu poate fi citit."); continue }
+        $isUtf16 = $bytes.Length -gt 3 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or $bytes[1] -eq 0 -or $bytes[3] -eq 0)
+        $text = if ($isUtf16) { [Text.Encoding]::Unicode.GetString($bytes) } else { [Text.Encoding]::Default.GetString($bytes) }
+        foreach ($line in ($text -split "`r?`n")) {
+            $path = $null
+            if ($line -match '(?i)([a-z]:\\[^|]+?\.exe)') { $path = $Matches[1] }
+            elseif ($line -match '(?i)(%[a-z0-9_()]+%\\[^|]+?\.exe)') { $path = [Environment]::ExpandEnvironmentVariables($Matches[1]) }
+            if (-not $path) { continue }
+            $when = $null
+            if ($line -match '(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                try { $when = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal) } catch { }
+            }
+            if ($when -and $when -lt $Since) { continue }
+            Add-ExecTrace $path 'PCA' $when
+        }
+    }
+
+    # UserAssist - GUI programs launched by the user (ROT13 names, last run time)
+    $kf = @{
+        '{F38BF404-1D43-42F2-9305-67DE0B28FC23}' = $env:SystemRoot
+        '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}' = "$env:SystemRoot\System32"
+        '{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}' = "$env:SystemRoot\SysWOW64"
+        '{6D809377-6AF0-444B-8957-A3773F02200E}' = $env:ProgramFiles
+        '{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}' = ${env:ProgramFiles(x86)}
+        '{374DE290-123F-4565-9164-39C4925E467B}' = (Join-Path $env:USERPROFILE 'Downloads')
+        '{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}' = (Join-Path $env:USERPROFILE 'Desktop')
+    }
+    $skip = 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider'
+    Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist' -ErrorAction SilentlyContinue | ForEach-Object {
+        $props = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Count') -ErrorAction SilentlyContinue
+        if (-not $props) { return }
+        foreach ($pr in $props.PSObject.Properties) {
+            if ($skip -contains $pr.Name) { continue }
+            $name = Convert-Rot13 $pr.Name
+            foreach ($g in $kf.Keys) { if ($name.StartsWith($g, [StringComparison]::OrdinalIgnoreCase)) { $name = $kf[$g] + $name.Substring($g.Length) } }
+            $b = $pr.Value -as [byte[]]
+            if (-not $b -or $b.Length -lt 68) { continue }
+            $ft = [BitConverter]::ToInt64($b, 60)
+            if ($ft -le 0) { continue }
+            $when = [DateTime]::FromFileTime($ft)
+            if ($when -lt $Since) { continue }
+            Add-ExecTrace $name 'UserAssist' $when
+        }
+    }
+
+    # MuiCache + Compatibility Assistant Store: paths of executed programs (no reliable time)
+    $mui = Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache' -ErrorAction SilentlyContinue
+    if ($mui) { foreach ($pr in $mui.PSObject.Properties) { if ($pr.Name -match '(?i)^([a-z]:\\.+?\.exe)\.(FriendlyAppName|ApplicationCompany)$') { Add-ExecTrace $Matches[1] 'MuiCache' } } }
+    $cas = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store' -ErrorAction SilentlyContinue
+    if ($cas) { foreach ($pr in $cas.PSObject.Properties) { if ($skip -notcontains $pr.Name) { Add-ExecTrace $pr.Name 'AppCompatStore' } } }
+
+    # ShimCache (AppCompatCache): executables Windows has seen, even long after deletion
+    try {
+        $raw = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache' -ErrorAction Stop).AppCompatCache
+        foreach ($e in [ReignPcCheck.Native]::ParseShimCache($raw)) { Add-ExecTrace ($e.Substring(0, $e.LastIndexOf('|'))) 'ShimCache' }
+    } catch { $Notes.Add('ShimCache nu poate fi citit.') }
+}
+
+# ============================================================================
+#  8c. MEMORY OF WINDOWS SERVICES - the smallest traces
+#      PcaSvc / SysMain / DiagTrack keep paths of programs that ran, DPS keeps
+#      "!!name.exe!date!" entries, Dnscache keeps resolved domains. They stay in
+#      memory until reboot, even if the file, Prefetch and logs were deleted.
+#      Only regex matches (.exe/.dll/.sys paths, cheat/licensing domains) are kept.
+# ============================================================================
+Invoke-Section 'Memoria serviciilor Windows (PcaSvc, DPS, SysMain, DNS) - doar nume' {
+    if (-not (Test-IsAdmin)) { $Notes.Add('Memoria serviciilor nu poate fi citita fara Administrator.'); return }
+    $svc = @{}
+    Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'PcaSvc', 'DPS', 'Dnscache', 'SysMain', 'DiagTrack' -and $_.ProcessId -gt 0 } | ForEach-Object { $svc[$_.Name] = [int]$_.ProcessId }
+    $pathRx = '(?:[a-z]:|\\device\\harddiskvolume\d+)\\[^\x00-\x1f"<>|*?:]{1,250}?\.(?:exe|dll|sys)\b'
+    $doneP = @{}
+    foreach ($name in 'PcaSvc', 'SysMain', 'DiagTrack') {
+        $sp = $svc[$name]
+        if (-not $sp) { $Notes.Add("Serviciul $name nu ruleaza (urmele din memoria lui lipsesc)."); continue }
+        if ($doneP.ContainsKey($sp)) { continue }; $doneP[$sp] = 1
+        $m = [ReignPcCheck.Native]::ScanStrings($sp, $pathRx, [string[]]@('.exe', '.dll', '.sys'), 8, 30000, 768MB)
+        if ($null -eq $m) { $Notes.Add("Memoria serviciului $name nu poate fi citita."); continue }
+        foreach ($s in $m) { Add-ExecTrace $s "$name(memorie)" }
+    }
+    if ($svc['DPS']) {
+        $m = [ReignPcCheck.Native]::ScanStrings($svc['DPS'], '!!([^!\x00]{1,200}?\.exe)!\d{4}/\d{2}/\d{2}:\d{2}:\d{2}:\d{2}!', [string[]]@('!!'), 8, 10000, 512MB)
+        if ($null -eq $m) { $Notes.Add('Memoria serviciului DPS nu poate fi citita.') }
+        foreach ($s in @($m)) { if ($s -match '^!!(.+?\.exe)!') { Add-ExecTrace $Matches[1] 'DPS(memorie)' } }
+    } else { $Notes.Add('Serviciul DPS nu ruleaza.') }
+
+    # DNS: domains of cheat shops / loader licensing servers, from the cache and Dnscache memory
+    $authWords = @('keyauth', 'auth.gg', 'authgg', 'cryptolens', 'licensegate')
+    $domWords = @($authWords) + @($CheatKeywords | Where-Object { $_ -notmatch '[ _]' -and $_.Length -ge 5 })
+    $names = New-Object System.Collections.Generic.HashSet[string]
+    try { Get-DnsClientCache -ErrorAction Stop | ForEach-Object { [void]$names.Add([string]$_.Entry) } } catch { }
+    if ($svc['Dnscache']) {
+        $m = [ReignPcCheck.Native]::ScanStrings($svc['Dnscache'], '\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*\.[a-z]{2,12}\b', [string[]]$domWords, 6, 2000, 256MB)
+        foreach ($s in @($m)) { [void]$names.Add($s) }
+    }
+    $reportedDom = @{}
+    foreach ($dn in $names) {
+        if (-not $dn) { continue }
+        $d = $dn.ToLowerInvariant().TrimEnd('.')
+        if ($reportedDom.ContainsKey($d)) { continue }
+        $w = $domWords | Where-Object { $d.Contains($_) } | Select-Object -First 1
+        if (-not $w) { continue }
+        $reportedDom[$d] = 1
+        $sev = if ($authWords -contains $w) { 'MEDIUM' } else { 'HIGH' }
+        $why = if ($sev -eq 'MEDIUM') { 'Serviciu de licentiere folosit de foarte multe loadere de cheat (si de unele aplicatii legit).' } else { 'Domeniu cu nume de cheat accesat de pe acest PC de la ultimul restart.' }
+        Add-Finding $sev 'Retea' "Domeniu suspect in cache-ul DNS: $d" $why $d
+    }
+}
+
+# ============================================================================
+#  9. NTFS USN JOURNAL (deleted executables, recreated journal)
+# ============================================================================
+if (-not $SkipUsn) {
+    Invoke-Section 'Jurnal NTFS USN (executabile sterse, jurnal recreat)' {
+        $ntfs = @($FixedDrives | Where-Object { $_.FileSystem -eq 'NTFS' })
+        foreach ($d in $ntfs) {
+            $letter = $d.DeviceID.TrimEnd(':')
+            $info = [ReignPcCheck.Native]::QueryJournal($letter)
+            if (-not $info.Ok) {
+                if ($info.Error -eq 1179) {
+                    # The system drive always has a journal; data drives often never had one
+                    if ($d.DeviceID -eq $env:SystemDrive) { Add-Finding HIGH 'Anti-forensic' "Jurnal USN inexistent pe $($d.DeviceID)" 'Jurnalul NTFS al partitiei de sistem lipseste: a fost sters (fsutil usn deletejournal).' }
+                    else { Add-Finding INFO 'Anti-forensic' "Fara jurnal USN pe $($d.DeviceID)" 'Partitie de date fara jurnal NTFS (frecvent normal). Stergerile de pe aceasta partitie nu pot fi verificate.' }
+                }
+                elseif ($info.Error -eq 5) { $Notes.Add("USN $($d.DeviceID): acces refuzat (necesita Administrator).") }
+                else { $Notes.Add("USN $($d.DeviceID): eroare $($info.Error)") }
+                continue
+            }
+            try {
+                $created = [DateTime]::FromFileTime([long]$info.JournalId)
+                if ($created -gt $Since -and $created -lt (Get-Date).AddMinutes(5)) {
+                    $sev = if ($BootTime -and $created -gt $BootTime.AddMinutes(10)) { 'HIGH' } else { 'MEDIUM' }
+                    Add-Finding $sev 'Anti-forensic' "Jurnal USN recreat recent pe $($d.DeviceID)" 'Jurnalul de modificari NTFS a fost creat in perioada verificata: de obicei inseamna ca a fost sters manual pentru a ascunde stergerea fisierelor.' '' $created
+                }
+            } catch { }
+            $del = [ReignPcCheck.Native]::ReadDeletes($letter, $SinceFt, [string[]]$ExecExt, 20000)
+            $other = New-Object System.Collections.Generic.List[string]
+            $pfList = New-Object System.Collections.Generic.List[string]
+            foreach ($e in $del) {
+                $when = [DateTime]::FromFileTime($e.TimeStamp)
+                $lk = $e.Name.ToLowerInvariant()
+                if (-not $UsnDeleted.ContainsKey($lk) -or $UsnDeleted[$lk] -lt $when) { $UsnDeleted[$lk] = $when }
+                $kw = Find-Keyword $e.Name
+                if ($kw) {
+                    Add-Finding $kw.Severity 'Stergere' "Fisier sters: $($e.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind)) pe $($d.DeviceID)." $e.Name $when
+                } elseif ($e.Name -match '(?i)\.pf$' -and $e.Name -notmatch '^(?i)(Layout|ReadyBoot)') {
+                    $pfList.Add(('{0:yyyy-MM-dd HH:mm}  {1}' -f $when, $e.Name))
+                } elseif ($e.Name -match '(?i)\.(exe|sys|asi|ahk|lua)$') {
+                    $other.Add(('{0:yyyy-MM-dd HH:mm}  {1}' -f $when, $e.Name))
+                }
+            }
+            if ($pfList.Count -gt 0) {
+                # Windows itself prunes Prefetch only when it is near its ~1024 entry limit
+                $prefetchFull = $PrefetchCount -ge 900
+                $sev = if ($prefetchFull) { 'INFO' } elseif ($pfList.Count -ge 10) { 'HIGH' } else { 'MEDIUM' }
+                $why = if ($prefetchFull) { 'Prefetch este aproape plin, Windows sterge singur intrarile vechi (normal).' } else { 'Prefetch nu este plin, deci Windows nu avea motiv sa stearga .pf: cineva a sters manual urme de executie.' }
+                Add-Finding $sev 'Anti-forensic' "Fisiere Prefetch sterse pe $($d.DeviceID): $($pfList.Count)" $why (($pfList | Select-Object -Last 40) -join "`n")
+            }
+            if ($other.Count -gt 0) {
+                $uniq = @($other | Select-Object -Unique)
+                Add-Finding INFO 'Stergere' "Executabile sterse pe $($d.DeviceID): $($uniq.Count)" 'Lista pentru verificare manuala (include installere si update-uri legitime).' (($uniq | Select-Object -Last 60) -join "`n")
+            }
+        }
+    }
+}
+
+# ============================================================================
+#  10. RECYCLE BIN (executables deleted to the bin)
+# ============================================================================
+Invoke-Section 'Recycle Bin (executabile/cheat-uri sterse)' {
+    foreach ($d in $FixedDrives) {
+        $rb = Join-Path $d.DeviceID '$Recycle.Bin'
+        if (-not (Test-Path -LiteralPath $rb)) { continue }
+        $iFiles = Get-ChildItem -LiteralPath $rb -Recurse -Force -File -Filter '$I*' -ErrorAction SilentlyContinue
+        foreach ($i in $iFiles) {
+            try {
+                $b = [IO.File]::ReadAllBytes($i.FullName)
+                if ($b.Length -lt 28) { continue }
+                $ver = [BitConverter]::ToInt64($b, 0)
+                $delTime = [DateTime]::FromFileTime([BitConverter]::ToInt64($b, 16))
+                if ($ver -eq 2) { $len = [BitConverter]::ToInt32($b, 24); $name = [Text.Encoding]::Unicode.GetString($b, 28, [Math]::Min($len * 2, $b.Length - 28)).TrimEnd([char]0) }
+                else { $name = [Text.Encoding]::Unicode.GetString($b, 24, [Math]::Min(520, $b.Length - 24)).Split([char]0)[0] }
+                if ($delTime -lt $Since) { continue }
+                $kw = Find-Keyword $name
+                if ($kw) { Add-Finding $kw.Severity 'Stergere' "In Recycle Bin: $(Split-Path $name -Leaf)" "Potrivire '$($kw.Word)'." $name $delTime }
+                elseif ($name -match '(?i)\.(exe|dll|sys|asi|ahk|lua)$') { Add-Finding LOW 'Stergere' "Executabil sters in Recycle Bin: $(Split-Path $name -Leaf)" '' $name $delTime }
+            } catch { }
+        }
+    }
+}
+
+# ============================================================================
+#  10a. LONG-TERM HISTORY - Amcache (SHA1 of every executable Windows saw),
+#       SRUM (30 days of program activity + network bytes), Jump Lists.
+#       Locked system files are copied through a shadow copy into a private
+#       temp folder, read read-only and deleted right after.
+# ============================================================================
+$AmcacheSha1 = @{}     # sha1 -> path (every inventoried file, for the hash list)
+$LongHistory = @{ Amcache = $null; Srum = $null }
+Invoke-Section 'Istoric lung (Amcache cu SHA1, SRUM 30 zile + trafic, Jump Lists)' {
+    if (-not (Test-IsAdmin)) { $Notes.Add('Amcache si SRUM necesita Administrator.'); return }
+    $work = Join-Path $env:TEMP ('pcc_' + $CheckId)
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        # ---- Amcache: every executable Windows inventoried, with SHA1 ----
+        # Win11 24H2+/26xxx keeps the file inventory in InventoryApplicationFile.db (SQLite);
+        # older builds keep it in the Amcache.hve hive. Both are read from shadow copies.
+        $amDir = Join-Path $env:SystemRoot 'appcompat\Programs'
+        $amRows = New-Object System.Collections.Generic.List[object]   # path, sha1, text, seen
+        $iafDb = Join-Path $amDir 'InventoryApplicationFile.db'
+        if (Test-Path -LiteralPath $iafDb) {
+            $dbCopy = Join-Path $work 'iaf.db'
+            & esentutl.exe /y $iafDb /vss /d $dbCopy 2>&1 | Out-Null
+            if (Test-Path -LiteralPath $dbCopy) {
+                foreach ($rec in [ReignPcCheck.Sqlite]::Records($dbCopy)) {
+                    $fl = $rec.Split([char]0x1f)
+                    $pi = -1
+                    for ($i = 0; $i -lt $fl.Count; $i++) { if ($fl[$i] -match '^[a-z]:\\') { $pi = $i; break } }
+                    if ($pi -lt 0) { continue }
+                    $sha1 = if ($pi -gt 0 -and $fl[$pi - 1] -match '^0000([0-9a-f]{40})$') { $Matches[1] } else { '' }
+                    $seen = $null
+                    for ($i = $fl.Count - 1; $i -gt $pi; $i--) { if ($fl[$i] -match '^#(1[23]\d{16})$') { $seen = [DateTime]::FromFileTime([long]$Matches[1]); break } }
+                    $amRows.Add([pscustomobject]@{ Path = $fl[$pi]; Sha1 = $sha1; Text = (($fl[($pi + 1)..([Math]::Min($fl.Count - 1, $pi + 10))] | Where-Object { $_ -and $_ -notmatch '^#' }) -join ' '); Seen = $seen })
+                }
+            }
+        }
+        if ($amRows.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $amDir 'Amcache.hve'))) {
+            foreach ($fn in 'Amcache.hve', 'Amcache.hve.LOG1', 'Amcache.hve.LOG2') {
+                $src = Join-Path $amDir $fn
+                if (Test-Path -LiteralPath $src) { & esentutl.exe /y $src /vss /d (Join-Path $work $fn) 2>&1 | Out-Null }
+            }
+            $hive = [ReignPcCheck.Hive]::Load((Join-Path $work 'Amcache.hve'))
+            if ($hive) {
+                try {
+                    $root = $hive.OpenSubKey('Root\InventoryApplicationFile')
+                    if ($root) {
+                        foreach ($sub in $root.GetSubKeyNames()) {
+                            $k = $root.OpenSubKey($sub); if (-not $k) { continue }
+                            try {
+                                $path = [string]$k.GetValue('LowerCaseLongPath')
+                                if (-not $path) { continue }
+                                $sha1 = if ([string]$k.GetValue('FileId') -match '^0000([0-9a-f]{40})$') { $Matches[1] } else { '' }
+                                $amRows.Add([pscustomobject]@{ Path = $path; Sha1 = $sha1; Text = "$($k.GetValue('Name')) $($k.GetValue('OriginalFileName')) $($k.GetValue('Publisher')) $($k.GetValue('ProductName'))"; Seen = [DateTime]::FromFileTime([ReignPcCheck.Native]::KeyLastWrite($k)) })
+                            } finally { $k.Close() }
+                        }
+                        $root.Close()
+                    }
+                } finally { $hive.Close() }
+            } else { $Notes.Add("Amcache.hve nu a putut fi incarcat (eroare $([ReignPcCheck.Hive]::LastError)).") }
+        }
+        if ($amRows.Count -gt 0) {
+            $kept = 0
+            foreach ($r in $amRows) {
+                if ($r.Sha1) { $AmcacheSha1[$r.Sha1] = $r.Path }
+                # Name / original name / publisher / product: catches renamed cheats too
+                $kw = Find-Keyword "$($r.Path) $($r.Text)"
+                $recent = $r.Seen -and $r.Seen -ge $Since
+                if ($kw -or ((Test-UserWritablePath $r.Path) -and $recent)) {
+                    $script:LastTrace = $null
+                    Add-ExecTrace $r.Path 'Amcache'
+                    if ($LastTrace) { $LastTrace.Sha1 = $r.Sha1; if (-not $LastTrace.FirstSeen) { $LastTrace.FirstSeen = $r.Seen } }
+                    $kept++
+                    if ($kw -and -not (Find-Keyword $r.Path) -and -not (Test-Path -LiteralPath $r.Path)) {
+                        Add-Finding $kw.Severity 'Executie' "Fisier cu metadate de cheat: $(Split-Path $r.Path -Leaf)" "Numele fisierului pare nevinovat, dar metadatele inventariate de Windows (nume original / produs / editor) contin '$($kw.Word)' ($($kw.Kind)). Fisierul $(if (Test-Path -LiteralPath $r.Path) { 'exista' } else { 'NU mai exista' })." "$($r.Path) | sha1=$($r.Sha1) | $($r.Text)" $r.Seen
+                    }
+                }
+            }
+            $LongHistory.Amcache = $amRows.Count
+            Add-Finding INFO 'Executie' 'Amcache analizat' "$($amRows.Count) executabile inventariate de Windows (cu SHA1); $kept relevante (locatii ale userului vazute in ultimele $LookbackDays zile, sau nume/metadate suspecte)."
+        } elseif ($null -eq $LongHistory.Amcache) { $Notes.Add('Amcache nu a putut fi citit (shadow copy indisponibil sau format necunoscut).') }
+        # ---- SRUM (SRUDB.dat, ESE database) ----
+        $sruDir = Join-Path $env:SystemRoot 'System32\sru'
+        if (Test-Path -LiteralPath (Join-Path $sruDir 'SRUDB.dat')) {
+            $sw = Join-Path $work 'sru'; New-Item -ItemType Directory -Force -Path $sw | Out-Null
+            Get-ChildItem -LiteralPath $sruDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)^(SRUDB\.dat|SRU.*\.(log|chk|jrs))$' } | ForEach-Object {
+                & esentutl.exe /y $_.FullName /vss /d (Join-Path $sw $_.Name) 2>&1 | Out-Null
+            }
+            $db = Join-Path $sw 'SRUDB.dat'
+            if (Test-Path -LiteralPath $db) {
+                Push-Location $sw
+                & esentutl.exe /r sru /i 2>&1 | Out-Null                        # replay the copied logs (clean shutdown)
+                if ($LASTEXITCODE -ne 0) { & esentutl.exe /p $db /o 2>&1 | Out-Null }   # fall back to repairing the copy
+                Pop-Location
+                $rows = [ReignPcCheck.Srum]::Read($db, $sw)
+                if ($rows.Count -eq 0) { $Notes.Add("SRUM nu a putut fi citit ($([ReignPcCheck.Srum]::LastError)).") }
+                $inPeriod = 0
+                foreach ($row in $rows) {
+                    $parts = $row.Split('|')
+                    if ($parts.Count -lt 4) { continue }
+                    $ft = [long]$parts[$parts.Count - 3]
+                    if ($ft -le 0) { continue }
+                    $when = [DateTime]::FromFileTime($ft)
+                    if ($when -lt $Since) { continue }
+                    $path = ($parts[0..($parts.Count - 4)] -join '|')
+                    $inPeriod++
+                    $script:LastTrace = $null
+                    Add-ExecTrace $path 'SRUM' $when
+                    if ($LastTrace) { $LastTrace.NetSent += [long]$parts[$parts.Count - 2]; $LastTrace.NetRecv += [long]$parts[$parts.Count - 1] }
+                }
+                $LongHistory.Srum = $rows.Count
+                Add-Finding INFO 'Executie' 'SRUM analizat' "$($rows.Count) programe in baza de date SRUM (~30 zile); $inPeriod active in ultimele $LookbackDays zile. SRUM scrie pe disc o data pe ora: ultima ora poate lipsi."
+            } else { $Notes.Add('SRUM nu a putut fi copiat (shadow copy indisponibil).') }
+        }
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # ---- Jump Lists + Recent: programs/archives opened from Explorer or the taskbar ----
+    # Only executable paths and names that match the signature lists are kept (no documents).
+    $jl = 0
+    $recent = Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
+    $jfiles = @(Get-ChildItem -LiteralPath (Join-Path $recent 'AutomaticDestinations'), (Join-Path $recent 'CustomDestinations') -File -ErrorAction SilentlyContinue)
+    $jfiles += @(Get-ChildItem -LiteralPath $recent -Filter '*.lnk' -File -ErrorAction SilentlyContinue)
+    $rxPath = [regex]'(?i)[a-z]:\\[^\x00-\x1f"<>|*?:]{1,240}?\.(exe|zip|rar|7z|dll|ahk)(?![a-z0-9])'
+    foreach ($jf in $jfiles) {
+        if ($jf.LastWriteTime -lt $Since) { continue }
+        try { $bytes = [IO.File]::ReadAllBytes($jf.FullName) } catch { continue }
+        $txt = [Text.Encoding]::Unicode.GetString($bytes) + ' ' + [Text.Encoding]::Default.GetString($bytes)
+        foreach ($m in $rxPath.Matches($txt)) {
+            $p = $m.Value
+            if ($p -match '(?i)\.(exe|dll)$') { Add-ExecTrace $p 'JumpList'; $jl++ }
+            else {
+                $kw = Find-Keyword (Split-Path $p -Leaf)
+                if ($kw) { Add-Finding $kw.Severity 'Fisiere' "Arhiva deschisa: $(Split-Path $p -Leaf)" "Potrivire '$($kw.Word)' ($($kw.Kind)) in Jump Lists / Recent; fisierul $(if (Test-Path -LiteralPath $p) { 'exista' } else { 'NU mai exista' })." $p $jf.LastWriteTime }
+            }
+        }
+    }
+    Add-Finding INFO 'Executie' 'Jump Lists analizate' "$($jfiles.Count) fisiere, $jl cai de executabile extrase."
+}
+
+# Optional list of known cheat hashes (SHA1 or SHA256, one per line, "hash name"),
+# from a local file or an https URL given by the staff. Only DOWNLOADED, nothing is sent.
+$KnownHashes = @{}
+if ($HashList) {
+    try {
+        $raw = if ($HashList -match '^https://') { (Invoke-WebRequest -Uri $HashList -UseBasicParsing -TimeoutSec 20).Content } else { [IO.File]::ReadAllText($HashList) }
+        foreach ($line in ($raw -split "`r?`n")) {
+            if ($line -match '^\s*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\b\s*(.*)$') { $KnownHashes[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
+        }
+        Add-Finding INFO 'Sistem' 'Lista de hash-uri incarcata' "$($KnownHashes.Count) hash-uri de cheat-uri cunoscute."
+    } catch { $Notes.Add("Lista de hash-uri nu a putut fi incarcata: $($_.Exception.Message)") }
+}
+$PackerSections = '(?i)^(\.vmp\d|\.themida|\.winlice|\.enigma\d|UPX\d|\.MPRESS\d|\.aspack|\.adata|\.nsp\d|\.petite|\.boom|\.obsidium|\.sforce|\.taz|\.arch|\.packed)$'
+$HashCache = @{}
+function Get-FileHashes([string]$Path) {
+    $k = $Path.ToLowerInvariant()
+    if ($HashCache.ContainsKey($k)) { return $HashCache[$k] }
+    $r = $null
+    try {
+        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($fi.Length -le 100MB) { $r = @{ sha1 = (Get-FileHash -LiteralPath $Path -Algorithm SHA1).Hash.ToLowerInvariant(); sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() } }
+    } catch { }
+    $HashCache[$k] = $r
+    $r
+}
+# Amcache hashes that match the list: file may be long gone, the hash stays
+foreach ($h in $AmcacheSha1.Keys) {
+    if ($KnownHashes.ContainsKey($h)) { Add-Finding HIGH 'Executie' "Hash de cheat cunoscut: $(Split-Path $AmcacheSha1[$h] -Leaf)" "SHA1 din Amcache corespunde cu '$($KnownHashes[$h])' din lista de hash-uri. Detectia nu depinde de numele fisierului." "$($AmcacheSha1[$h]) | sha1=$h" }
+}
+
+# ============================================================================
+#  10b. CORRELATION - one finding per program, with every source that saw it
+# ============================================================================
+Invoke-Section 'Corelare urme de executie (toate sursele)' {
+    # Merge name-only traces (DPS) into full-path traces with the same file name
+    $byName = @{}
+    foreach ($t in $ExecTraces.Values) {
+        if (-not $t.Path) { continue }
+        $n = $t.Name.ToLowerInvariant()
+        if (-not $byName.ContainsKey($n)) { $byName[$n] = New-Object System.Collections.Generic.List[object] }
+        $byName[$n].Add($t)
+    }
+    foreach ($k in @($ExecTraces.Keys)) {
+        $t = $ExecTraces[$k]
+        if ($t.Path) { continue }
+        $n = $t.Name.ToLowerInvariant()
+        if ($byName.ContainsKey($n)) {
+            foreach ($x in $byName[$n]) { foreach ($s in $t.Sources) { [void]$x.Sources.Add($s) } }
+            $ExecTraces.Remove($k)
+        }
+    }
+    # Sources that carry an execution time inside the analysed period
+    $timedSources = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    $stats = @{ total = $ExecTraces.Count; reported = 0; hashed = 0; ctx = 0 }
+    foreach ($t in $ExecTraces.Values) {
+        $src = (@($t.Sources) | Sort-Object) -join ', '
+        $isTimed = @($t.Sources | Where-Object { $timedSources -contains $_ }).Count -gt 0
+        $exists = if ($t.Path) { Test-Path -LiteralPath $t.Path } else { $null }
+        $usnDel = $UsnDeleted[$t.Name.ToLowerInvariant()]
+        $state = if ($exists -eq $true) { 'fisierul exista' } elseif ($exists -eq $false) { 'fisierul NU mai exista' } else { 'cale necunoscuta' }
+        if ($usnDel) { $state += ('; STERGERE confirmata in jurnalul NTFS la {0:yyyy-MM-dd HH:mm}' -f $usnDel) }
+        if (($t.NetSent + $t.NetRecv) -gt 0) { $state += ('; trafic de retea {0:N1} MB (SRUM)' -f (($t.NetSent + $t.NetRecv) / 1MB)) }
+        if ($t.FirstSeen) { $state += ('; prima aparitie in Amcache {0:yyyy-MM-dd HH:mm}' -f $t.FirstSeen) }
+        # Where does the run sit against FiveM play sessions?
+        $rel = if (-not (Test-GamePath $t.Path)) { Get-SessionRelation $t.Times } else { $null }
+        if ($rel) { $state += "; $($rel.Text)" }
+        # Evidence carries the SHA1 (Amcache) so staff can look the file up even after deletion
+        $label = if ($t.Path) { $t.Path } else { $t.Name }
+        $ev = if ($t.Sha1) { "$label | sha1=$($t.Sha1)" } else { $label }
+
+        # Known-hash list: independent of the file name
+        $cand = $exists -eq $true -and $t.Path -match '(?i)\.(exe|dll)$' -and (Test-UserWritablePath $t.Path)
+        if ($cand -and $KnownHashes.Count -gt 0) {
+            $hh = Get-FileHashes $t.Path; $stats.hashed++
+            $hit = $null
+            if ($hh) { foreach ($hv in $hh.sha1, $hh.sha256) { if ($KnownHashes.ContainsKey($hv)) { $hit = $hv } } }
+            if ($hit) {
+                Add-Finding HIGH 'Executie' "Hash de cheat cunoscut: $($t.Name)" "Fisierul corespunde cu '$($KnownHashes[$hit])' din lista de hash-uri (detectie independenta de nume); $state. Surse: $src." "$label | $hit" $t.Last
+                $stats.reported++; continue
+            }
+        }
+
+        $kw = Find-Keyword $label
+        $kwMeta = $null
+        if (-not $kw -and $exists -and $t.Path -match '(?i)\.exe$') {
+            try { $vi = (Get-Item -LiteralPath $t.Path).VersionInfo; $kwMeta = Find-Keyword "$($vi.OriginalFilename) $($vi.ProductName) $($vi.FileDescription) $($vi.InternalName)" } catch { }
+        }
+        if ($kw) {
+            $sev = $kw.Severity; $age = ''
+            if (-not $isTimed -and -not $usnDel -and $exists -ne $true) {
+                # only undated sources (ShimCache, MuiCache, memory): could be older than the analysed period
+                if ($sev -eq 'HIGH') { $sev = 'MEDIUM' }
+                $age = ' Fara data: urma poate fi mai veche decat perioada verificata.'
+            }
+            Add-Finding $sev 'Executie' "Rulat: $($t.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind)); $state. Surse: $src.$age" $ev $t.Last
+            $stats.reported++; continue
+        }
+        if ($kwMeta) {
+            Add-Finding HIGH 'Executie' "Program redenumit rulat: $($t.Name)" "Metadatele fisierului indica '$($kwMeta.Word)' ($($kwMeta.Kind)); $state. Surse: $src." $ev $t.Last
+            $stats.reported++; continue
+        }
+        if ($t.Name -notmatch '(?i)\.exe$') { continue }
+        if ($isTimed) {
+            if ($exists -eq $false -and (Test-UserWritablePath $t.Path) -and -not (Test-AppUpdated $t.Path)) {
+                $sev = Get-DeletedSeverity $t.Path
+                $title = "Rulat apoi sters: $($t.Name)"
+                if ($rel) {
+                    $title = if ($rel.Kind -eq 'during') { "Rulat in timpul FiveM, apoi sters: $($t.Name)" } else { "Rulat inainte de FiveM, apoi sters: $($t.Name)" }
+                    # ran while playing (or right before) and deleted within 24h after that session: the clean-up pattern.
+                    # Installers / updaters delete themselves and are left out.
+                    $isInstaller = $t.Name -match $InstallerNames
+                    if (-not $isInstaller -and $usnDel -and $usnDel -ge $rel.Session.Start.AddMinutes(-15) -and ($usnDel - $rel.Session.End).TotalHours -le 24) {
+                        $sev = if ($sev -eq 'MEDIUM') { 'HIGH' } else { 'MEDIUM' }
+                        $state += '; sters la scurt timp dupa sesiunea de joc (tipar de curatare)'
+                    }
+                }
+                Add-Finding $sev 'Executie' $title "Executie in perioada verificata, dar $state. Surse: $src." $ev $(if ($rel) { $rel.When } else { $t.Last })
+                $stats.reported++
+            } elseif ($cand) {
+                # Unsigned + packed with a commercial protector: how almost every cheat loader ships
+                $sig = Get-Signer $t.Path
+                if ($sig.Status -ne 'Valid') {
+                    $secs = [ReignPcCheck.Native]::PeSections($t.Path)
+                    $pk = if ($secs) { @($secs.Split(',') | Where-Object { $_ -match $PackerSections }) } else { @() }
+                    if ($pk.Count -gt 0) {
+                        $psev = if ($rel) { 'HIGH' } else { 'MEDIUM' }
+                        Add-Finding $psev 'Executie' "Executabil nesemnat si protejat rulat: $($t.Name)" "Sectiuni $($pk -join ', ') (VMProtect / Themida / Enigma / UPX). Loaderele de cheat-uri sunt aproape mereu impachetate asa, dar si unele programe legitime; $state. Surse: $src." $ev $(if ($rel) { $rel.When } else { $t.Last })
+                        $stats.reported++
+                    } elseif ($rel -and $sig.Status -ne 'Valid' -and $t.Path -notmatch $DevToolPaths -and $t.Name -notmatch $InstallerNames -and $stats.ctx -lt 20) {
+                        $stats.ctx++
+                        Add-Finding LOW 'Executie' "Program nesemnat rulat $(if ($rel.Kind -eq 'during') { 'in timpul' } else { 'inainte de' }) FiveM: $($t.Name)" "Program dintr-o locatie a userului, fara semnatura; $state. Surse: $src. Context: de intrebat ce face." $ev $rel.When
+                        $stats.reported++
+                    }
+                }
+            }
+        } elseif ($usnDel -and $exists -ne $true -and ($null -eq $t.Path -or $t.Path -eq '' -or ((Test-UserWritablePath $t.Path) -and -not (Test-AppUpdated $t.Path)))) {
+            # seen only in service memory / untimed registry, but its deletion is in the journal for this period
+            $sev = if ($t.Path) { Get-DeletedSeverity $t.Path } else { 'LOW' }
+            Add-Finding $sev 'Executie' "Urma de executie + stergere: $($t.Name)" "Programul apare in $src si a fost sters in perioada verificata; $state." $label $usnDel
+            $stats.reported++
+        }
+    }
+    Add-Finding INFO 'Executie' 'Corelare urme de executie' ("{0} programe unice vazute in toate sursele; {1} raportate." -f $stats.total, $stats.reported)
+    # Game started (Prefetch run time) but no CitizenFX log for that session, while older logs still exist:
+    # the log of exactly that session was deleted.
+    $missing = @(Get-MissingSessionLog $FiveMGameStarts $FiveMLogStarts $FiveMSessions $Since)
+    if ($missing.Count -gt 0) {
+        Add-Finding $(if ($missing.Count -ge 2) { 'HIGH' } else { 'MEDIUM' }) 'Anti-forensic' "Sesiuni FiveM fara log CitizenFX ($($missing.Count))" 'Prefetch arata ca jocul a pornit, dar logul acelei sesiuni lipseste, desi loguri mai vechi exista: logul a fost sters (de obicei ca sa ascunda ce s-a intamplat in acea sesiune).' (($missing | ForEach-Object { 'joc pornit {0:yyyy-MM-dd HH:mm}' -f $_ }) -join ' | ') ($missing | Sort-Object -Descending | Select-Object -First 1)
+    }
+}
+
+# ============================================================================
+#  11. KERNEL DRIVERS
+# ============================================================================
+Invoke-Section 'Drivere kernel incarcate' {
+    $drv = @(Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Where-Object { $_.State -eq 'Running' })
+    foreach ($d in $drv) {
+        $path = ($d.PathName -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot
+        $file = (Split-Path $path -Leaf).ToLowerInvariant()
+        if ($DriverHigh -contains $file) { Add-Finding HIGH 'Kernel' "Driver de cheat/mapper incarcat: $file" 'Driver folosit pentru incarcarea cheat-urilor kernel.' $path; continue }
+        if ($DriverMedium -contains $file) { Add-Finding MEDIUM 'Kernel' "Driver vulnerabil incarcat: $file" 'Driver legit dar abuzat frecvent de cheat-uri (verifica daca userul are soft RGB/OC care il foloseste).' $path; continue }
+        $kw = Find-Keyword "$($d.Name) $path"
+        if ($kw) { Add-Finding $kw.Severity 'Kernel' "Driver suspect: $($d.Name)" "Potrivire '$($kw.Word)'." $path; continue }
+        if (Test-UserWritablePath $path) {
+            Add-Finding HIGH 'Kernel' "Driver incarcat din folder de user: $($d.Name)" '' $path; continue
+        }
+        $sig = Get-Signer $path
+        if ($sig.Status -ne 'Valid' -and $sig.Status -ne 'Missing') {
+            Add-Finding MEDIUM 'Kernel' "Driver nesemnat incarcat: $($d.Name)" "Semnatura: $($sig.Status)" $path
+        }
+    }
+    # Registered kernel services whose image lives in user folders or no longer exists
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue | ForEach-Object {
+        $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+        if (-not $p -or $p.Type -notin 1, 2 -or -not $p.ImagePath) { return }
+        $img = (([string]$p.ImagePath) -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot -replace '(?i)^system32', "$env:SystemRoot\System32"
+        if (Test-UserWritablePath $img) {
+            $exists = Test-Path -LiteralPath $img
+            $sev = if ($exists) { 'HIGH' } else { 'MEDIUM' }
+            Add-Finding $sev 'Kernel' "Serviciu driver din folder de user: $($_.PSChildName)" ("Fisier exista: {0}" -f $exists) $img
+        }
+    }
+}
+
+# ============================================================================
+#  12. HARDWARE HINTS (DMA cards, Arduino-style input spoofers)
+# ============================================================================
+Invoke-Section 'Hardware (DMA / spoofere de input)' {
+    $devs = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.Status -eq 'OK' })
+    foreach ($d in $devs) {
+        $id = [string]$d.PNPDeviceID
+        $vidpid = if ($id -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}|VID_[0-9A-F]{4}&PID_[0-9A-F]{4})') { $Matches[1] } else { '' }
+        if ($id -match '(?i)^PCI\\VEN_10EE') { Add-Finding HIGH 'Hardware' 'Placa PCIe Xilinx (FPGA) detectata' 'Cardurile FPGA Xilinx sunt folosite pentru cheat-uri DMA (pot fi si echipament profesional).' "$($d.Name) [$vidpid]" }
+        elseif ($id -match '(?i)VID_(2341|2A03|1B4F|239A)&') { Add-Finding MEDIUM 'Hardware' "Placa Arduino/microcontroler conectata: $($d.Name)" 'Folosite pentru aimbot/macro prin emulare de mouse (kmbox/arduino). Poate fi hobby legitim.' $vidpid }
+        elseif ($id -match '(?i)VID_1A86&') { Add-Finding INFO 'Hardware' "Adaptor serial CH340: $($d.Name)" 'Prezent in multe dispozitive; uneori in kmbox.' $vidpid }
+    }
+}
+
+# ============================================================================
+#  13. USER FOLDERS - file NAMES only, matched against signatures
+# ============================================================================
+Invoke-Section 'Fisiere cu nume de cheat (doar nume, Downloads/Desktop/Temp)' {
+    $dirs = @(
+        (Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $env:USERPROFILE 'Desktop'),
+        $env:TEMP, (Join-Path $env:LOCALAPPDATA 'Temp'), (Join-Path $env:APPDATA ''), $env:LOCALAPPDATA, $env:ProgramData
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+    foreach ($dir in $dirs) {
+        $depth = if ($dir -match '(?i)AppData|ProgramData') { 1 } else { 3 }
+        Get-ChildItem -LiteralPath $dir -Recurse -Depth $depth -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.PSIsContainer) {
+                $kw = Find-Keyword $_.Name
+                if ($kw -and $kw.Kind -eq 'cheat') { Add-Finding HIGH 'Fisiere' "Folder cu nume de cheat: $($_.Name)" '' $_.FullName $_.LastWriteTime }
+                return
+            }
+            if ($_.Extension -notmatch '(?i)^\.(exe|dll|sys|asi|lua|ahk|zip|rar|7z|bat|ps1)$') { return }
+            $kw = Find-Keyword $_.Name
+            if ($kw) { Add-Finding $kw.Severity 'Fisiere' "Fisier: $($_.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind))." $_.FullName $_.LastWriteTime }
+        }
+    }
+}
+
+# ============================================================================
+#  ASSESSMENT - risk score, validity of the check, staff checklist
+# ============================================================================
+$order = @{ HIGH = 0; MEDIUM = 1; LOW = 2; INFO = 3 }
+$sorted = @($Findings | Sort-Object @{ Expression = { $order[$_.Severity] } }, Category, When)
+$i = 0
+foreach ($f in $sorted) { $i++; $f | Add-Member -NotePropertyName Id -NotePropertyValue ('F{0:D3}' -f $i) -Force }
+$cHigh = @($sorted | Where-Object Severity -eq 'HIGH').Count
+$cMed = @($sorted | Where-Object Severity -eq 'MEDIUM').Count
+$cLow = @($sorted | Where-Object Severity -eq 'LOW').Count
+$cInfo = @($sorted | Where-Object Severity -eq 'INFO').Count
+
+# Risk score: diminishing per category, so 20 rows of one kind never outweigh
+# two independent kinds of evidence. 'Sistem' describes the check itself, not the player.
+$weights = @{ HIGH = 30; MEDIUM = 10; LOW = 2; INFO = 0 }
+$catScore = @{}
+foreach ($f in $sorted) {
+    if ($f.Category -eq 'Sistem') { continue }
+    if (-not $catScore.ContainsKey($f.Category)) { $catScore[$f.Category] = 0 }
+    $catScore[$f.Category] = [Math]::Min(45, $catScore[$f.Category] + $weights[$f.Severity])
+}
+$score = [int][Math]::Min(100, [double](($catScore.Values | Measure-Object -Sum).Sum))
+# Without a single HIGH (direct evidence) indicators alone can never reach "RIDICAT"
+$hasHigh = @($sorted | Where-Object { $_.Severity -eq 'HIGH' -and $_.Category -ne 'Sistem' }).Count -gt 0
+if (-not $hasHigh) { $score = [Math]::Min($score, 50) }
+$riskLevel = if ($score -ge 60) { 'RIDICAT' } elseif ($score -ge 25) { 'MODERAT' } else { 'SCAZUT' }
+$antiForensic = @($sorted | Where-Object { $_.Category -eq 'Anti-forensic' -and $_.Severity -in 'HIGH', 'MEDIUM' }).Count
+$directCats = @($sorted | Where-Object { $_.Severity -eq 'HIGH' -and $_.Category -notin 'Anti-forensic', 'Sistem' } | Select-Object -ExpandProperty Category -Unique)
+
+# Validity of the check: can staff rely on it?
+$validity = New-Object System.Collections.Generic.List[object]
+function Add-Validity([string]$Name, [string]$Status, [string]$Detail) { $validity.Add([pscustomobject]@{ name = $Name; status = $Status; detail = $Detail }) }
+$isAdmin = Test-IsAdmin
+Add-Validity 'Rulat ca Administrator' $(if ($isAdmin) { 'ok' } else { 'fail' }) $(if ($isAdmin) { 'Toate sursele au putut fi citite.' } else { 'Prefetch, BAM, jurnalul NTFS, memoria serviciilor si handle-urile nu au fost verificate.' })
+Add-Validity 'FiveM pornit in timpul verificarii' $(if ($FiveMPids.Count -gt 0) { 'ok' } else { 'warn' }) $(if ($FiveMPids.Count -gt 0) { "Procese de joc analizate: $($FiveMPids.Count)." } else { 'Overlay-urile, handle-urile externe si DLL-urile din joc nu au putut fi verificate.' })
+$upMin = if ($BootTime) { [int]((Get-Date) - $BootTime).TotalMinutes } else { -1 }
+Add-Validity 'Fara restart recent' $(if ($upMin -ge 30) { 'ok' } else { 'warn' }) $(if ($upMin -ge 0) { "PC pornit de $upMin minute. Urmele din memorie dispar la restart." } else { 'Ora pornirii necunoscuta.' })
+$svcState = foreach ($s in 'PcaSvc', 'DPS', 'SysMain', 'EventLog') { $g = Get-Service -Name $s -ErrorAction SilentlyContinue; if (-not $g -or $g.Status -ne 'Running') { $s } }
+Add-Validity 'Servicii de urmarire active' $(if (-not $svcState) { 'ok' } else { 'warn' }) $(if (-not $svcState) { 'PcaSvc, DPS, SysMain si Event Log ruleaza.' } else { "Oprite: $(@($svcState) -join ', '). Executiile nu se mai inregistreaza complet." })
+if ($isAdmin) {
+    Add-Validity 'Prefetch activ si populat' $(if ($PrefetchCount -ge 40) { 'ok' } elseif ($PrefetchCount -gt 0) { 'warn' } else { 'fail' }) "$PrefetchCount fisiere .pf."
+    $usnC = [ReignPcCheck.Native]::QueryJournal($env:SystemDrive.TrimEnd(':'))
+    Add-Validity "Jurnal NTFS pe $($env:SystemDrive)" $(if ($usnC.Ok) { 'ok' } elseif ($usnC.Error -eq 1179) { 'fail' } else { 'warn' }) $(if ($usnC.Ok) { 'Stergerile de fisiere pot fi verificate.' } elseif ($usnC.Error -eq 1179) { 'Jurnalul lipseste: stergerile nu pot fi verificate.' } else { "Eroare $($usnC.Error)." })
+}
+if ($isAdmin) {
+    $lhOk = ($null -ne $LongHistory.Amcache) -and ($null -ne $LongHistory.Srum)
+    $lhMissing = @(); if ($null -eq $LongHistory.Amcache) { $lhMissing += 'Amcache' }; if ($null -eq $LongHistory.Srum) { $lhMissing += 'SRUM' }
+    Add-Validity 'Istoric lung (Amcache, SRUM)' $(if ($lhOk) { 'ok' } else { 'warn' }) $(if ($lhOk) { "Amcache: $($LongHistory.Amcache) fisiere; SRUM: $($LongHistory.Srum) programe." } else { "Necitit: $($lhMissing -join ', '). Urmele mai vechi de cateva zile pot lipsi." })
+}
+Add-Validity 'Lista de hash-uri de cheat-uri' $(if ($KnownHashes.Count -gt 0) { 'ok' } else { 'warn' }) $(if ($KnownHashes.Count -gt 0) { "$($KnownHashes.Count) hash-uri comparate (fisiere existente + Amcache)." } else { 'Nu a fost data o lista (-HashList): cheat-urile redenumite se prind doar dupa comportament si metadate.' })
+$failedSections = @($SectionLog | Where-Object { -not $_.ok })
+Add-Validity 'Toate modulele de verificare au rulat' $(if ($failedSections.Count -eq 0) { 'ok' } else { 'warn' }) $(if ($failedSections.Count -eq 0) { "$($SectionLog.Count) module rulate." } else { "Esuate: $(($failedSections | ForEach-Object name) -join '; ')" })
+$validityStatus = if (-not $isAdmin) { 'INVALIDA' } elseif (@($validity | Where-Object { $_.status -ne 'ok' }).Count -gt 0) { 'PARTIALA' } else { 'VALIDA' }
+
+$decision = if ($validityStatus -eq 'INVALIDA') { 'Verificarea nu este valida: a rulat fara Administrator. Rezultatul nu poate sta la baza unei decizii; reia check-ul ca Administrator.' }
+elseif ($riskLevel -eq 'RIDICAT') { 'Dovezi multiple si independente. Parcurge checklist-ul cu jucatorul; daca dovezile HIGH nu au o explicatie verificabila, decizia apartine staff-ului.' }
+elseif ($riskLevel -eq 'MODERAT') { 'Exista indicii care cer explicatii. Parcurge checklist-ul inainte de orice decizie.' }
+else { 'Nu s-au gasit dovezi relevante in sursele verificate. Asta nu exclude un cheat DMA (alt PC) sau urme sterse inainte de un restart.' }
+
+$reasons = @($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' -and $_.Category -ne 'Sistem' } |
+    Group-Object Category | ForEach-Object { $_.Group | Select-Object -First 1 } |
+    Sort-Object @{ Expression = { $order[$_.Severity] } } | Select-Object -First 6 |
+    ForEach-Object { [pscustomobject]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title } })
+
+# Staff checklist: concrete things to ask during the screenshare, derived from the evidence
+$checklist = New-Object System.Collections.Generic.List[object]
+function Add-Check([string]$Text, [string]$Ref = '') {
+    foreach ($c in $checklist) { if ($c.text -eq $Text) { return } }
+    if ($checklist.Count -lt 24) { $checklist.Add([pscustomobject]@{ text = $Text; ref = $Ref }) }
+}
+function Get-Subject([string]$Title) { $ix = $Title.LastIndexOf(': '); if ($ix -ge 0) { $Title.Substring($ix + 2) } else { $Title } }
+if (-not $isAdmin) { Add-Check 'Reia verificarea ca Administrator (Win+R, comanda, Ctrl+Shift+Enter). Fara admin rezultatul nu e valid.' }
+if ($FiveMPids.Count -eq 0) { Add-Check 'Cere jucatorului sa porneasca FiveM, sa intre pe server si reia verificarea (overlay-uri, handle-uri si DLL-uri din joc).' }
+if ($upMin -ge 0 -and $upMin -lt 30) { Add-Check "Intreaba de ce a fost repornit PC-ul acum $upMin minute, chiar inainte de verificare." }
+foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' })) {
+    $subj = Get-Subject $f.Title
+    $path = ($f.Evidence -split ' \| ')[0]
+    $isPath = $path -match '^[A-Za-z]:\\'
+    switch ($f.Category) {
+        'Extern' { Add-Check "Task Manager > Details > $subj > click dreapta > Open file location. Cere explicatie: programul are acces la memoria FiveM." $f.Id }
+        'Overlay' { Add-Check "Cere un screenshot local (Win+Shift+S) peste joc si compara-l cu stream-ul: o fereastra stream-proof apare doar local ($subj)." $f.Id }
+        'Unload' { Add-Check "Intreaba ce este ${subj}: a fost incarcat in proces si apoi scos (unload)." $f.Id }
+        'Injectie' { Add-Check "Intreaba de DLL-ul $subj gasit in procesul jocului sau al unui overlay." $f.Id }
+        'Crash' { Add-Check "Intreaba de $subj, prezent in joc la un crash." $f.Id }
+        'Executie' {
+            if ($isPath -and (Test-Path -LiteralPath (Split-Path ($path -replace '<user>', $env:USERNAME) -Parent))) { Add-Check "Cere deschiderea folderului $(Split-Path $path -Parent) in Explorer si arata $subj." $f.Id }
+            else { Add-Check "Intreaba ce era $subj si de ce nu mai exista$(if ($f.When) { " (ultima urma: $($f.When))" })." $f.Id }
+        }
+        'Stergere' { Add-Check "Intreaba de fisierul sters $subj$(if ($f.When) { " ($($f.When))" })." $f.Id }
+        'Retea' { Add-Check "Intreaba de site-ul $subj, accesat de pe acest PC." $f.Id }
+        'Anti-forensic' { Add-Check "Intreaba de ce: $($f.Title)." $f.Id }
+        'Defender' { Add-Check 'Cere deschiderea Windows Security > Protection history (si Exclusions) si verifica intrarile.' $f.Id }
+        'Kernel' { Add-Check "Cere explicatie pentru: $($f.Title)." $f.Id }
+        'Proces' { Add-Check "Task Manager > Details: cere deschiderea locatiei pentru $subj." $f.Id }
+        'Fisiere' { Add-Check "Cere deschiderea folderului $(Split-Path $path -Parent) si arata $subj." $f.Id }
+        'FiveM' { Add-Check 'Cere deschiderea folderului FiveM.app (plugins, mods, fisierele din radacina) si verifica continutul.' $f.Id }
+        'Hardware' { Add-Check "Cere Device Manager si identificarea dispozitivului: $subj." $f.Id }
+        'GTA' { Add-Check "Cere deschiderea folderului GTA V si verifica fisierul $subj (data modificarii, de unde provine)." $f.Id }
+    }
+}
+Add-Check 'Cere deschiderea Recycle Bin, sortat dupa data stergerii, si verifica executabilele/arhivele recente.'
+Add-Check 'Compara sigiliul din consola cu cel din raportul primit (sectiunea Integritate).'
+
+# Timeline: dated findings + system events
+$timeline = New-Object System.Collections.Generic.List[object]
+foreach ($f in $sorted) { if ($f.When) { $timeline.Add([pscustomobject]@{ when = $f.When; severity = $f.Severity; category = $f.Category; title = $f.Title; ref = $f.Id }) } }
+if ($BootTime) { $timeline.Add([pscustomobject]@{ when = $BootTime.ToString('yyyy-MM-dd HH:mm:ss'); severity = 'SYS'; category = 'Sistem'; title = 'Pornire PC (ultimul boot)'; ref = '' }) }
+$timeline.Add([pscustomobject]@{ when = $CheckStart.ToString('yyyy-MM-dd HH:mm:ss'); severity = 'SYS'; category = 'Sistem'; title = 'Inceputul verificarii'; ref = '' })
+foreach ($s in $FiveMSessions) {
+    $timeline.Add([pscustomobject]@{ when = $s.Start.ToString('yyyy-MM-dd HH:mm:ss'); severity = 'SYS'; category = 'FiveM'; title = 'Sesiune FiveM pornita'; ref = '' })
+    if ($s.Source -notmatch 'proces activ') { $timeline.Add([pscustomobject]@{ when = $s.End.ToString('yyyy-MM-dd HH:mm:ss'); severity = 'SYS'; category = 'FiveM'; title = ('Sesiune FiveM inchisa ({0:N0} min)' -f ($s.End - $s.Start).TotalMinutes); ref = '' }) }
+}
+$timelineSorted = @($timeline | Sort-Object when -Descending)
+
+# ============================================================================
+#  REPORT - self-contained HTML case file. Data is embedded as JSON; the
+#  content block is sealed with SHA-256 so staff can detect later edits.
+# ============================================================================
+$duration = (Get-Date) - $CheckStart
+$osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+$content = [ordered]@{
+    assessment = [ordered]@{
+        score = $score; level = $riskLevel; decision = $decision
+        counts = [ordered]@{ high = $cHigh; medium = $cMed; low = $cLow; info = $cInfo }
+        antiForensic = $antiForensic; directCategories = @($directCats); reasons = @($reasons)
+    }
+    validity = [ordered]@{ status = $validityStatus; checks = $validity.ToArray() }
+    checklist = $checklist.ToArray()
+    timeline = @($timelineSorted)
+    findings = @($sorted | ForEach-Object { [ordered]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title; detail = $_.Detail; evidence = $_.Evidence; when = $_.When } })
+    sections = $SectionLog.ToArray()
+    notes = @($Notes | ForEach-Object { Hide-Personal $_ })
+}
+$contentJson = (ConvertTo-Json -InputObject $content -Depth 6 -Compress).Replace('</', '<\/')
+$sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($contentJson))
+$sealHex = (-join ($sha | ForEach-Object { $_.ToString('X2') })).Substring(0, 16)
+$seal = '{0}-{1}-{2}-{3}' -f $sealHex.Substring(0, 4), $sealHex.Substring(4, 4), $sealHex.Substring(8, 4), $sealHex.Substring(12, 4)
+$meta = [ordered]@{
+    id = $CheckId; version = $ScriptVersion; seal = $seal; scriptHash = $ScriptHash
+    started = $CheckStart.ToString('yyyy-MM-dd HH:mm:ss'); durationSec = [int]$duration.TotalSeconds; lookbackDays = $LookbackDays
+    os = $(if ($osInfo) { "$($osInfo.Caption) ($($osInfo.BuildNumber))" } else { 'Windows' })
+    admin = $isAdmin; fivemRunning = ($FiveMPids.Count -gt 0)
+}
+$metaJson = (ConvertTo-Json -InputObject $meta -Depth 3 -Compress).Replace('</', '<\/')
+
+$template = @'
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC Check - dosar __ID__</title>
+<style>
+:root{
+  --bg:#0e0f11;--surface:#15171a;--surface2:#1b1e22;--line:#272b31;--line2:#323741;
+  --text:#e8eaed;--muted:#a1a8b2;--faint:#838b96;
+  --high:#f0575c;--med:#e6ac2e;--low:#6c9cf0;--info:#8a919b;--ok:#46b885;--focus:#9cc2ff;
+  --sans:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Arial,sans-serif;
+  --mono:"Cascadia Mono","Cascadia Code",Consolas,"Courier New",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);font-variant-numeric:tabular-nums}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.mono{font-family:var(--mono)}
+.wrap{max-width:1320px;margin:0 auto;padding:0 28px}
+/* header */
+.top{border-bottom:1px solid var(--line);background:var(--surface)}
+.top .wrap{display:flex;gap:24px;align-items:flex-end;justify-content:space-between;padding-top:18px;padding-bottom:16px;flex-wrap:wrap}
+.kicker{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:0 0 4px}
+h1{font-size:20px;font-weight:600;margin:0;letter-spacing:.01em}
+.meta{display:grid;grid-template-columns:repeat(6,auto);gap:4px 22px;font-size:12px}
+.meta dt{color:var(--faint);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase}
+.meta dd{margin:0;font-family:var(--mono);color:var(--text)}
+/* layout */
+.layout{display:grid;grid-template-columns:196px 1fr;gap:36px;padding-top:26px;padding-bottom:60px}
+nav.toc{position:sticky;top:20px;align-self:start;font-size:13px}
+nav.toc ol{list-style:none;margin:0;padding:0;border-left:1px solid var(--line)}
+nav.toc a{display:flex;justify-content:space-between;gap:8px;padding:6px 12px;color:var(--muted);text-decoration:none;border-left:2px solid transparent;margin-left:-1px}
+nav.toc a:hover{color:var(--text)}
+nav.toc a.active{color:var(--text);border-left-color:var(--text)}
+nav.toc .n{font-family:var(--mono);color:var(--faint);font-size:11.5px}
+section{margin-bottom:44px;scroll-margin-top:16px}
+.sh{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:16px}
+.sh .idx{font-family:var(--mono);color:var(--faint);font-size:12px}
+h2{font-size:16px;font-weight:600;margin:0}
+.sh .aside{margin-left:auto;color:var(--muted);font-size:12.5px}
+/* severity label: text + square marker, never colour alone */
+.sev{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:11.5px;font-weight:600;letter-spacing:.04em;white-space:nowrap}
+.sev::before{content:"";width:8px;height:8px;background:currentColor;display:inline-block}
+.sev.HIGH{color:var(--high)}.sev.MEDIUM{color:var(--med)}.sev.LOW{color:var(--low)}.sev.INFO,.sev.SYS{color:var(--info)}
+.sev.SYS::before{background:transparent;border:1px solid currentColor}
+/* verdict */
+.verdict{display:grid;grid-template-columns:minmax(230px,280px) 1fr minmax(240px,300px);border:1px solid var(--line);background:var(--surface)}
+.verdict>div{padding:20px 22px}
+.verdict>div+div{border-left:1px solid var(--line)}
+.label{font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin-bottom:6px}
+.level{font-size:34px;font-weight:700;letter-spacing:.02em;line-height:1.1}
+.level.RIDICAT{color:var(--high)}.level.MODERAT{color:var(--med)}.level.SCAZUT{color:var(--ok)}.level.NEVALID{color:var(--muted)}
+.scorebar{margin-top:14px;position:relative;height:6px;background:var(--surface2);border:1px solid var(--line2)}
+.scorebar i{position:absolute;left:0;top:0;bottom:0;background:currentColor}
+.scorebar b{position:absolute;top:-4px;bottom:-4px;width:1px;background:var(--line2)}
+.scorelegend{display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;color:var(--faint);margin-top:6px}
+.counts{display:grid;grid-template-columns:repeat(4,1fr);margin-top:18px;border-top:1px solid var(--line);padding-top:12px}
+.counts div{font-family:var(--mono);font-size:20px;font-weight:600}
+.counts span{display:block;font-size:10.5px;color:var(--faint);letter-spacing:.06em;font-family:var(--sans);font-weight:400}
+.decision{font-size:15px;line-height:1.55;margin:0 0 14px;max-width:62ch}
+.reasons{list-style:none;margin:0;padding:0}
+.reasons li{display:grid;grid-template-columns:92px 1fr;gap:10px;padding:7px 0;border-top:1px solid var(--line);font-size:13px}
+.reasons a{text-decoration:none}.reasons a:hover .t{text-decoration:underline}
+.reasons .c{color:var(--faint);font-size:12px;display:block}
+.vstatus{font-size:22px;font-weight:700;letter-spacing:.02em}
+.vstatus.VALIDA{color:var(--ok)}.vstatus.PARTIALA{color:var(--med)}.vstatus.INVALIDA{color:var(--high)}
+.vmini{list-style:none;margin:12px 0 0;padding:0;font-size:12.5px}
+.vmini li{display:flex;gap:8px;padding:4px 0;color:var(--muted)}
+.mark{font-family:var(--mono);font-weight:700;width:14px;flex:none;text-align:center}
+.mark.ok{color:var(--ok)}.mark.warn{color:var(--med)}.mark.fail{color:var(--high)}
+/* generic tables */
+table{width:100%;border-collapse:collapse}
+th{font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line2)}
+td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+tr.day td{background:var(--surface);color:var(--muted);font-family:var(--mono);font-size:12px;padding:6px 10px}
+.vtable td:first-child{width:28px}
+.vtable .d{color:var(--muted)}
+/* evidence groups */
+.group{border-top:1px solid var(--line);padding:14px 0}
+.group:first-child{border-top:0;padding-top:0}
+.gh{display:flex;align-items:baseline;gap:12px;margin-bottom:8px}
+.gh h3{font-size:14px;margin:0;font-weight:600}
+.gh .cnt{font-family:var(--mono);font-size:12px;color:var(--faint)}
+.gdesc{color:var(--faint);font-size:12.5px;margin:-4px 0 8px}
+.item{display:grid;grid-template-columns:92px 1fr;gap:10px;padding:8px 0}
+.item+.item{border-top:1px dashed var(--line)}
+.item .t{font-weight:600}
+.item .dt{color:var(--muted);font-size:13px;margin-top:2px}
+.ev{font-family:var(--mono);font-size:12px;color:#c9cfd6;background:var(--surface);border:1px solid var(--line);padding:6px 9px;margin-top:6px;white-space:pre-wrap;word-break:break-all;max-height:7.5em;overflow:hidden;position:relative}
+.ev.open{max-height:none}
+.more{background:none;border:0;color:var(--muted);font:12px var(--sans);padding:4px 0;cursor:pointer;text-decoration:underline}
+.when{font-family:var(--mono);font-size:12px;color:var(--faint)}
+.ref{font-family:var(--mono);font-size:11.5px;color:var(--faint);text-decoration:none}
+.ref:hover{color:var(--text)}
+/* checklist */
+.checks{list-style:none;margin:0;padding:0;counter-reset:c}
+.checks li{display:grid;grid-template-columns:28px 1fr auto;gap:10px;align-items:start;padding:10px 0;border-bottom:1px solid var(--line)}
+.checks input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--ok)}
+.checks label{cursor:pointer}
+.checks li.done label{color:var(--faint);text-decoration:line-through}
+.progress{font-family:var(--mono)}
+/* filters */
+.filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+.seg{display:inline-flex;border:1px solid var(--line2)}
+.seg button{background:transparent;color:var(--muted);border:0;border-left:1px solid var(--line2);font:600 12px var(--mono);padding:7px 11px;cursor:pointer;min-height:32px}
+.seg button:first-child{border-left:0}
+.seg button[aria-pressed="false"]{color:var(--faint);text-decoration:line-through;text-decoration-color:var(--line2)}
+.seg button[aria-pressed="true"]{background:#2a2f37;color:var(--text);box-shadow:inset 0 -2px 0 var(--text)}
+select,input[type=search]{background:var(--surface);color:var(--text);border:1px solid var(--line2);font:13px var(--sans);padding:6px 10px;min-height:32px}
+input[type=search]{flex:1;min-width:200px}
+.shown{color:var(--faint);font-size:12.5px;margin-left:auto}
+.ftable td.c1{width:92px}.ftable td.c2{width:118px;color:var(--muted)}.ftable td.c4{width:150px}
+.empty{padding:28px 10px;color:var(--muted);text-align:center;border-bottom:1px solid var(--line)}
+tr.flash td{background:#20242a}
+/* methodology */
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:32px}
+.notes{margin:0;padding-left:18px;color:var(--muted)}
+.notes li{margin:4px 0}
+.seal{display:flex;gap:18px;align-items:center;flex-wrap:wrap;border:1px solid var(--line);background:var(--surface);padding:14px 18px;margin-bottom:18px}
+.seal .code{font-family:var(--mono);font-size:18px;letter-spacing:.06em}
+.seal .st{font-weight:600}
+.seal .st.ok{color:var(--ok)}.seal .st.bad{color:var(--high)}.seal .st.na{color:var(--muted)}
+.small{font-size:12.5px;color:var(--muted)}
+footer{border-top:1px solid var(--line);color:var(--faint);font-size:12px;padding:16px 0 40px}
+/* responsive */
+@media (max-width:1100px){.verdict{grid-template-columns:1fr 1fr}.verdict>div:nth-child(2){grid-column:1/-1;border-left:0;border-top:1px solid var(--line);order:3}}
+@media (max-width:900px){
+  .layout{grid-template-columns:1fr;gap:12px}
+  nav.toc{position:static;overflow-x:auto}
+  nav.toc ol{display:flex;border-left:0;border-bottom:1px solid var(--line)}
+  nav.toc a{border-left:0;border-bottom:2px solid transparent;margin:0;white-space:nowrap}
+  nav.toc a.active{border-bottom-color:var(--text)}
+  .meta{grid-template-columns:repeat(3,auto)}
+  .verdict{grid-template-columns:1fr}.verdict>div+div{border-left:0;border-top:1px solid var(--line)}
+  .cols{grid-template-columns:1fr}
+  .ftable td.c2,.ftable th.c2{display:none}
+}
+@media print{
+  body{background:#fff;color:#111}
+  nav.toc,.filters,.more{display:none}
+  .layout{display:block}
+  .verdict,.seal,.ev,tr.day td{background:#fff}
+  .ev{max-height:none}
+}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <div><p class="kicker">FiveM PC Check &middot; dosar de verificare</p><h1 id="h-title">Raport __ID__</h1></div>
+  <dl class="meta" id="meta"></dl>
+</div></header>
+<noscript><div class="wrap" style="padding:20px 28px">Raportul are nevoie de JavaScript activ in browser pentru afisare.</div></noscript>
+<div class="wrap layout">
+  <nav class="toc" aria-label="Cuprins"><ol id="toc"></ol></nav>
+  <main id="main"></main>
+</div>
+<script type="application/json" id="report-content">__CONTENT__</script>
+<script type="application/json" id="report-meta">__META__</script>
+<script>
+(function(){
+"use strict";
+var C=JSON.parse(document.getElementById("report-content").textContent);
+var M=JSON.parse(document.getElementById("report-meta").textContent);
+var SEV=["HIGH","MEDIUM","LOW","INFO"];
+var CAT_ORDER=["Extern","Unload","Injectie","Overlay","Executie","Stergere","Retea","Crash","Kernel","Proces","Fisiere","FiveM","Anti-forensic","Defender","Hardware","GTA","Sistem"];
+var CAT_DESC={
+  "Extern":"Programe care au acces la memoria jocului - modul in care functioneaza un cheat extern.",
+  "Unload":"DLL-uri incarcate si scoase din proces inainte de verificare.",
+  "Injectie":"DLL-uri straine incarcate in FiveM sau in aplicatii de overlay/inregistrare.",
+  "Overlay":"Ferestre ascunse de captura (stream-proof) sau desenate peste joc.",
+  "Executie":"Programe rulate, corelate din mai multe surse Windows.",
+  "Stergere":"Fisiere sterse, din jurnalul NTFS si Recycle Bin.",
+  "Retea":"Domenii de cheat-uri sau de licentiere a loaderelor din cache-ul DNS.",
+  "Crash":"Module prezente in joc la crash (dump-uri FiveM, WER).",
+  "Kernel":"Drivere si setari care permit cheat-uri la nivel de kernel.",
+  "Anti-forensic":"Actiuni care sterg sau opresc urmele Windows.",
+  "Defender":"Detectii, excluderi si oprirea protectiei.",
+  "Hardware":"Dispozitive folosite pentru cheat-uri DMA sau emulare de input."
+};
+function el(t,a,k){var e=document.createElement(t);if(a){for(var n in a){if(a[n]==null)continue;if(n==="text")e.textContent=a[n];else if(n==="cls")e.className=a[n];else e.setAttribute(n,a[n]);}}(k||[]).forEach(function(x){if(x!=null)e.appendChild(typeof x==="string"?document.createTextNode(x):x);});return e;}
+function sev(s){return el("span",{cls:"sev "+s,text:s});}
+function arr(x){return x==null?[]:(Array.isArray(x)?x:[x]);}
+var findings=arr(C.findings),byId={};findings.forEach(function(f){byId[f.id]=f;});
+var main=document.getElementById("main"),toc=document.getElementById("toc");
+var secs=[];
+function section(id,title,aside){
+  var n=String(secs.length+1).padStart(2,"0");
+  var s=el("section",{id:id,"aria-labelledby":id+"-h"});
+  var h=el("div",{cls:"sh"},[el("span",{cls:"idx",text:n}),el("h2",{id:id+"-h",text:title})]);
+  if(aside)h.appendChild(el("span",{cls:"aside",text:aside}));
+  s.appendChild(h);main.appendChild(s);
+  var a=el("a",{href:"#"+id},[el("span",{text:title}),el("span",{cls:"n",text:n})]);
+  toc.appendChild(el("li",null,[a]));secs.push({id:id,a:a});
+  return s;
+}
+function refLink(id){return el("a",{cls:"ref",href:"#"+id,text:id,"data-ref":id});}
+
+/* meta */
+var meta=document.getElementById("meta");
+[["ID",M.id],["Data",M.started],["Durata",M.durationSec+" s"],["Perioada",M.lookbackDays+" zile"],["Versiune",M.version],["Script",String(M.scriptHash||"").substr(0,12)]].forEach(function(p){meta.appendChild(el("div",null,[el("dt",{text:p[0]}),el("dd",{text:p[1]})]));});
+
+/* 01 conclusion */
+var A=C.assessment,V=C.validity;
+var s1=section("concluzie","Concluzie");
+var v=el("div",{cls:"verdict"});
+var lv=el("div");
+var invalid=V.status==="INVALIDA";
+lv.appendChild(el("div",{cls:"label",text:"Nivel de risc"}));
+lv.appendChild(el("div",{cls:"level "+(invalid?"NEVALID":A.level),text:invalid?"NEVALID":A.level}));
+if(invalid)lv.appendChild(el("div",{cls:"small",style:"margin-top:4px",text:"Verificare incompleta. Indicii gasite: "+A.level+"."}));
+var bar=el("div",{cls:"scorebar level "+A.level,role:"img","aria-label":"Scor de risc "+A.score+" din 100"});
+bar.appendChild(el("i",{style:"width:"+A.score+"%"}));
+bar.appendChild(el("b",{style:"left:25%"}));bar.appendChild(el("b",{style:"left:60%"}));
+lv.appendChild(bar);
+lv.appendChild(el("div",{cls:"scorelegend"},[el("span",{text:"scor "+A.score+"/100"}),el("span",{text:"25 moderat \u00b7 60 ridicat"})]));
+var cn=el("div",{cls:"counts"});
+[["HIGH",A.counts.high],["MEDIUM",A.counts.medium],["LOW",A.counts.low],["INFO",A.counts.info]].forEach(function(c){cn.appendChild(el("div",null,[String(c[1]),el("span",{text:c[0]})]));});
+lv.appendChild(cn);
+var dc=el("div");
+dc.appendChild(el("div",{cls:"label",text:"Recomandare pentru staff"}));
+dc.appendChild(el("p",{cls:"decision",text:A.decision}));
+var rs=arr(A.reasons);
+if(rs.length){dc.appendChild(el("div",{cls:"label",text:"Motive principale"}));var ul=el("ul",{cls:"reasons"});
+rs.forEach(function(r){ul.appendChild(el("li",null,[sev(r.severity),el("a",{href:"#"+r.id,"data-ref":r.id},[el("span",{cls:"t",text:r.title}),el("span",{cls:"c",text:r.category+" \u00b7 "+r.id})])]));});dc.appendChild(ul);}
+else dc.appendChild(el("p",{cls:"small",text:"Nicio constatare HIGH sau MEDIUM."}));
+var vd=el("div");
+vd.appendChild(el("div",{cls:"label",text:"Validitatea verificarii"}));
+vd.appendChild(el("div",{cls:"vstatus "+V.status,text:V.status}));
+var vm=el("ul",{cls:"vmini"});
+arr(V.checks).forEach(function(k){vm.appendChild(el("li",null,[el("span",{cls:"mark "+k.status,"aria-label":k.status,text:k.status==="ok"?"\u2713":(k.status==="warn"?"!":"\u00d7")}),el("span",{text:k.name})]));});
+vd.appendChild(vm);
+v.appendChild(lv);v.appendChild(dc);v.appendChild(vd);s1.appendChild(v);
+
+/* 02 validity */
+var s2=section("validitate","Validitate",V.status);
+var vt=el("table",{cls:"vtable"});
+vt.appendChild(el("thead",null,[el("tr",null,[el("th",{text:""}),el("th",{text:"Conditie"}),el("th",{text:"Detalii"})])]));
+var vb=el("tbody");
+arr(V.checks).forEach(function(k){vb.appendChild(el("tr",null,[el("td",null,[el("span",{cls:"mark "+k.status,text:k.status==="ok"?"\u2713":(k.status==="warn"?"!":"\u00d7")})]),el("td",{text:k.name}),el("td",{cls:"d",text:k.detail})]));});
+vt.appendChild(vb);s2.appendChild(vt);
+
+/* 03 evidence by category */
+var key=findings.filter(function(f){return (f.severity==="HIGH"||f.severity==="MEDIUM")&&f.category!=="Sistem";});
+var s3=section("dovezi","Dovezi cheie",key.length+" HIGH/MEDIUM");
+if(!key.length)s3.appendChild(el("p",{cls:"empty",text:"Nu exista dovezi HIGH sau MEDIUM."}));
+var cats={};key.forEach(function(f){(cats[f.category]=cats[f.category]||[]).push(f);});
+Object.keys(cats).sort(function(a,b){var ia=CAT_ORDER.indexOf(a),ib=CAT_ORDER.indexOf(b);return (ia<0?99:ia)-(ib<0?99:ib);}).forEach(function(c){
+  var list=cats[c];var hi=list.filter(function(f){return f.severity==="HIGH";}).length;
+  var g=el("div",{cls:"group"});
+  g.appendChild(el("div",{cls:"gh"},[el("h3",{text:c}),el("span",{cls:"cnt",text:hi+" HIGH \u00b7 "+(list.length-hi)+" MEDIUM"})]));
+  if(CAT_DESC[c])g.appendChild(el("p",{cls:"gdesc",text:CAT_DESC[c]}));
+  list.forEach(function(f){g.appendChild(itemView(f));});
+  s3.appendChild(g);
+});
+function evBlock(text){
+  var box=el("div",{cls:"ev",text:text});
+  var wrap=el("div",null,[box]);
+  if(text.split("\n").length>5||text.length>420){var b=el("button",{cls:"more",type:"button","aria-expanded":"false",text:"arata tot"});
+    b.addEventListener("click",function(){var o=box.classList.toggle("open");b.setAttribute("aria-expanded",o);b.textContent=o?"restrange":"arata tot";});wrap.appendChild(b);}
+  return wrap;
+}
+function itemView(f){
+  var body=el("div",null,[el("div",{cls:"t",text:f.title})]);
+  if(f.detail)body.appendChild(el("div",{cls:"dt",text:f.detail}));
+  if(f.evidence)body.appendChild(evBlock(f.evidence));
+  var side=el("div",null,[sev(f.severity),el("div",{cls:"when",text:f.when||""}),refLink(f.id)]);
+  return el("div",{cls:"item"},[side,body]);
+}
+
+/* 04 timeline */
+var tl=arr(C.timeline);
+var s4=section("cronologie","Cronologie",tl.length+" evenimente");
+var tt=el("table");tt.appendChild(el("thead",null,[el("tr",null,[el("th",{text:"Ora"}),el("th",{text:"Sev."}),el("th",{text:"Categorie"}),el("th",{text:"Eveniment"}),el("th",{text:"Ref"})])]));
+var tb=el("tbody"),lastDay="";
+tl.forEach(function(e){var d=(e.when||"").substr(0,10);if(d!==lastDay){lastDay=d;tb.appendChild(el("tr",{cls:"day"},[el("td",{colspan:"5",text:d})]));}
+  tb.appendChild(el("tr",null,[el("td",{cls:"mono",text:(e.when||"").substr(11)}),el("td",null,[sev(e.severity)]),el("td",{cls:"small",text:e.category}),el("td",{text:e.title}),el("td",null,[e.ref?refLink(e.ref):""])]));});
+if(!tl.length)tb.appendChild(el("tr",null,[el("td",{colspan:"5",cls:"empty",text:"Nicio constatare cu data."})]));
+tt.appendChild(tb);s4.appendChild(tt);
+
+/* 05 checklist */
+var ck=arr(C.checklist);
+var s5=section("checklist","Checklist screenshare");
+var prog=el("span",{cls:"aside progress"});s5.querySelector(".sh").appendChild(prog);
+var ol=el("ol",{cls:"checks"});
+function updProg(){var all=ol.querySelectorAll("input").length,done=ol.querySelectorAll("input:checked").length;prog.textContent=done+"/"+all+" verificate";}
+ck.forEach(function(c,ix){var id="ck"+ix;var cb=el("input",{type:"checkbox",id:id});
+  var li=el("li",null,[cb,el("label",{"for":id,text:c.text}),c.ref?refLink(c.ref):el("span")]);
+  cb.addEventListener("change",function(){li.classList.toggle("done",cb.checked);updProg();});ol.appendChild(li);});
+s5.appendChild(ol);updProg();
+
+/* 06 all findings */
+var s6=section("constatari","Toate constatarile",findings.length+" total");
+var state={sev:{HIGH:true,MEDIUM:true,LOW:true,INFO:false},cat:"",q:""};
+var fl=el("div",{cls:"filters",role:"group","aria-label":"Filtre"});
+var seg=el("div",{cls:"seg",role:"group","aria-label":"Severitate"});
+SEV.forEach(function(s){var n=findings.filter(function(f){return f.severity===s;}).length;
+  var b=el("button",{type:"button","aria-pressed":String(state.sev[s]),text:s+" "+n});
+  b.addEventListener("click",function(){state.sev[s]=!state.sev[s];b.setAttribute("aria-pressed",String(state.sev[s]));render();});seg.appendChild(b);});
+var catSel=el("select",{"aria-label":"Categorie"},[el("option",{value:"",text:"Toate categoriile"})]);
+Array.from(new Set(findings.map(function(f){return f.category;}))).sort().forEach(function(c){catSel.appendChild(el("option",{value:c,text:c}));});
+catSel.addEventListener("change",function(){state.cat=catSel.value;render();});
+var q=el("input",{type:"search",placeholder:"Cauta in titlu, detalii, dovezi...","aria-label":"Cauta"});
+q.addEventListener("input",function(){state.q=q.value.toLowerCase();render();});
+var shown=el("span",{cls:"shown","aria-live":"polite"});
+fl.appendChild(seg);fl.appendChild(catSel);fl.appendChild(q);fl.appendChild(shown);s6.appendChild(fl);
+var ft=el("table",{cls:"ftable"});
+ft.appendChild(el("thead",null,[el("tr",null,[el("th",{text:"Sev."}),el("th",{cls:"c2",text:"Categorie"}),el("th",{text:"Constatare"}),el("th",{text:"Cand"})])]));
+var fb=el("tbody");ft.appendChild(fb);s6.appendChild(ft);
+function render(){
+  fb.textContent="";var n=0;
+  findings.forEach(function(f){
+    if(!state.sev[f.severity])return;if(state.cat&&f.category!==state.cat)return;
+    if(state.q&&(f.title+" "+f.detail+" "+f.evidence+" "+f.id).toLowerCase().indexOf(state.q)<0)return;
+    n++;
+    var body=el("td",null,[el("div",{cls:"t",text:f.title})]);
+    if(f.detail)body.appendChild(el("div",{cls:"dt small",text:f.detail}));
+    if(f.evidence)body.appendChild(evBlock(f.evidence));
+    fb.appendChild(el("tr",{id:f.id},[el("td",{cls:"c1"},[sev(f.severity),el("div",null,[el("span",{cls:"ref",text:f.id})])]),el("td",{cls:"c2",text:f.category}),body,el("td",{cls:"c4 when",text:f.when||""})]));
+  });
+  if(!n)fb.appendChild(el("tr",null,[el("td",{colspan:"4",cls:"empty",text:"Nicio constatare nu corespunde filtrelor."})]));
+  shown.textContent="Afisate "+n+" din "+findings.length;
+}
+render();
+/* jumping to a finding: make sure it is visible in the table, then highlight it */
+document.addEventListener("click",function(e){var a=e.target.closest("[data-ref]");if(!a)return;var id=a.getAttribute("data-ref"),f=byId[id];if(!f)return;
+  e.preventDefault();state.sev[f.severity]=true;state.cat="";state.q="";catSel.value="";q.value="";
+  seg.querySelectorAll("button").forEach(function(b,i){b.setAttribute("aria-pressed",String(state.sev[SEV[i]]));});render();
+  var row=document.getElementById(id);if(row){row.scrollIntoView({block:"center"});row.classList.add("flash");setTimeout(function(){row.classList.remove("flash");},1600);row.setAttribute("tabindex","-1");row.focus({preventScroll:true});}});
+
+/* 07 integrity + methodology */
+var s7=section("integritate","Integritate si metodologie");
+var st=el("span",{cls:"st na",text:"se verifica..."});
+s7.appendChild(el("div",{cls:"seal"},[el("div",null,[el("div",{cls:"label",text:"Sigiliu continut"}),el("div",{cls:"code",text:M.seal})]),el("div",null,[el("div",{cls:"label",text:"Stare"}),st]),el("p",{cls:"small",style:"margin:0;max-width:60ch",text:"Sigiliul este afisat si in consola la final. Daca difera de cel notat de staff in timpul screenshare-ului sau starea este MODIFICAT, raportul a fost editat."})]));
+var raw=document.getElementById("report-content").textContent;
+/* SHA-256 in plain JS: works on file:// in every browser, no secure context needed */
+function sha256hex(bytes){
+  var K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  var H=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  var l=bytes.length,bl=((l+9+63)>>6)<<6,m=new Uint8Array(bl),i,t;m.set(bytes);m[l]=0x80;
+  var hi=Math.floor(l/0x20000000),lo=(l*8)>>>0;
+  m[bl-8]=(hi>>>24)&255;m[bl-7]=(hi>>>16)&255;m[bl-6]=(hi>>>8)&255;m[bl-5]=hi&255;
+  m[bl-4]=(lo>>>24)&255;m[bl-3]=(lo>>>16)&255;m[bl-2]=(lo>>>8)&255;m[bl-1]=lo&255;
+  var w=new Array(64);
+  for(var o=0;o<bl;o+=64){
+    for(t=0;t<16;t++)w[t]=(m[o+4*t]<<24)|(m[o+4*t+1]<<16)|(m[o+4*t+2]<<8)|m[o+4*t+3];
+    for(t=16;t<64;t++){var x=w[t-15],y=w[t-2];
+      var s0=((x>>>7)|(x<<25))^((x>>>18)|(x<<14))^(x>>>3),s1=((y>>>17)|(y<<15))^((y>>>19)|(y<<13))^(y>>>10);
+      w[t]=(w[t-16]+s0+w[t-7]+s1)|0;}
+    var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+    for(t=0;t<64;t++){
+      var S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7)),ch=(e&f)^(~e&g),t1=(h+S1+ch+K[t]+w[t])|0;
+      var S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10)),mj=(a&b)^(a&c)^(b&c),t2=(S0+mj)|0;
+      h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;}
+    H[0]=(H[0]+a)|0;H[1]=(H[1]+b)|0;H[2]=(H[2]+c)|0;H[3]=(H[3]+d)|0;H[4]=(H[4]+e)|0;H[5]=(H[5]+f)|0;H[6]=(H[6]+g)|0;H[7]=(H[7]+h)|0;}
+  return H.map(function(v){return (v>>>0).toString(16).padStart(8,"0");}).join("").toUpperCase();
+}
+try{
+  var bytes=window.TextEncoder?new TextEncoder().encode(raw):new Uint8Array(unescape(encodeURIComponent(raw)).split("").map(function(c){return c.charCodeAt(0);}));
+  var okSeal=sha256hex(bytes).substr(0,16)===M.seal.replace(/-/g,"");
+  st.textContent=okSeal?"INTACT - continutul corespunde sigiliului":"MODIFICAT - continutul nu corespunde sigiliului";
+  st.className="st "+(okSeal?"ok":"bad");
+}catch(err){st.textContent="nu poate fi verificat";}
+var cols=el("div",{cls:"cols"});
+var mt=el("table");mt.appendChild(el("thead",null,[el("tr",null,[el("th",{text:"Modul"}),el("th",{text:"Durata"}),el("th",{text:"Stare"})])]));
+var mb=el("tbody");arr(C.sections).forEach(function(x){mb.appendChild(el("tr",null,[el("td",{text:x.name}),el("td",{cls:"mono",text:x.seconds+" s"}),el("td",null,[el("span",{cls:"mark "+(x.ok?"ok":"fail"),text:x.ok?"\u2713":"\u00d7"})])]));});
+mt.appendChild(mb);
+var right=el("div");
+right.appendChild(el("div",{cls:"label",text:"Note"}));
+var nl=el("ul",{cls:"notes"});arr(C.notes).forEach(function(n){nl.appendChild(el("li",{text:n}));});if(!arr(C.notes).length)nl.appendChild(el("li",{text:"Fara note."}));
+right.appendChild(nl);
+right.appendChild(el("div",{cls:"label",style:"margin-top:18px",text:"Confidentialitate"}));
+right.appendChild(el("p",{cls:"small",text:"Verificare locala, doar citire. Nu s-au colectat fisiere personale, istoric browser, parole, IP sau HWID; nimic nu a fost trimis pe internet. Din memoria serviciilor Windows s-au extras doar nume de programe si domenii din lista de cheat-uri. Numele userului si al PC-ului sunt mascate."}));
+right.appendChild(el("p",{cls:"small mono",style:"word-break:break-all",text:"Amprenta script (SHA256): "+(M.scriptHash||"necunoscut")}));
+right.appendChild(el("p",{cls:"small",text:"Sistem: "+M.os+" \u00b7 Administrator: "+(M.admin?"da":"nu")+" \u00b7 FiveM pornit: "+(M.fivemRunning?"da":"nu")}));
+cols.appendChild(el("div",null,[mt]));cols.appendChild(right);s7.appendChild(cols);
+
+var fo=el("footer",null,[el("div",{text:"O potrivire de nume sau de semnatura este un indiciu pentru staff, nu o condamnare automata. Fiecare rezultat HIGH/MEDIUM se verifica manual cu jucatorul."})]);
+main.appendChild(fo);
+
+/* active section in the table of contents */
+if("IntersectionObserver" in window){var io=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){secs.forEach(function(s){s.a.classList.toggle("active",s.id===en.target.id);});}});},{rootMargin:"-10% 0px -80% 0px"});secs.forEach(function(s){io.observe(document.getElementById(s.id));});}
+})();
+</script>
+</body>
+</html>
+'@
+$html = $template.Replace('__ID__', $CheckId).Replace('__META__', $metaJson).Replace('__CONTENT__', $contentJson)
+
+if (-not $ReportDir) { $ReportDir = [Environment]::GetFolderPath('Desktop') }
+if (-not (Test-Path -LiteralPath $ReportDir)) { $ReportDir = $env:USERPROFILE }
+$reportPath = Join-Path $ReportDir ("PCCheck_{0}_{1}.html" -f $CheckStart.ToString('yyyyMMdd_HHmm'), $CheckId)
+[IO.File]::WriteAllText($reportPath, $html, (New-Object Text.UTF8Encoding $false))
+$hash = (Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash
+
+# ============================================================================
+#  CONSOLE SUMMARY (what staff sees live on the screenshare)
+# ============================================================================
+$levelColor = switch ($riskLevel) { 'RIDICAT' { 'Red' } 'MODERAT' { 'Yellow' } default { 'Green' } }
+$valColor = switch ($validityStatus) { 'VALIDA' { 'Green' } 'PARTIALA' { 'Yellow' } default { 'Red' } }
+Write-Host ''
+Write-Host '  =====================================================' -ForegroundColor DarkCyan
+Write-Host ("   RISC: {0}  (scor {1}/100)" -f $riskLevel, $score) -ForegroundColor $levelColor
+Write-Host ("   VALIDITATE: {0}" -f $validityStatus) -ForegroundColor $valColor
+Write-Host ("   HIGH: {0}   MEDIUM: {1}   LOW: {2}   anti-forensic: {3}" -f $cHigh, $cMed, $cLow, $antiForensic)
+Write-Host '  =====================================================' -ForegroundColor DarkCyan
+foreach ($c in ($validity | Where-Object { $_.status -ne 'ok' })) { Write-Host ("  [!] {0}: {1}" -f $c.name, $c.detail) -ForegroundColor Yellow }
+foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' } | Select-Object -First 30)) {
+    $c = if ($f.Severity -eq 'HIGH') { 'Red' } else { 'Yellow' }
+    Write-Host ("  {0} [{1}] {2} - {3}" -f $f.Id, $f.Severity, $f.Category, $f.Title) -ForegroundColor $c
+    if ($f.Evidence) { Write-Host ("         {0}" -f (($f.Evidence -split "`n")[0])) -ForegroundColor DarkGray }
+}
+Write-Host ''
+Write-Host "  Checklist pentru staff: $($checklist.Count) pasi in raport (sectiunea 05)." -ForegroundColor Gray
+Write-Host "  Raport:   $(Hide-Personal $reportPath)" -ForegroundColor White
+Write-Host "  ID:       $CheckId" -ForegroundColor White
+Write-Host "  SIGILIU:  $seal" -ForegroundColor White
+Write-Host "  SHA256:   $hash" -ForegroundColor DarkGray
+Write-Host "  SCRIPT:   $ScriptHash" -ForegroundColor DarkGray
+Write-Host '  Staff: amprenta SCRIPT trebuie sa fie identica cu cea a fisierului oficial (Get-FileHash PCCheck.ps1).' -ForegroundColor DarkGray
+Write-Host '  Staff: noteaza ID-ul si SIGILIUL acum; raportul primit trebuie sa arate acelasi sigiliu, cu stare INTACT.' -ForegroundColor DarkGray
+if (-not $NoOpen) { try { Start-Process $reportPath } catch { } }
+
+# ============================================================================
+#  SELF-DELETE (the report stays, the tool disappears)
+# ============================================================================
+if (-not $NoSelfDelete) {
+    $targets = @()
+    if ($ScriptPath -and (Test-Path -LiteralPath $ScriptPath)) { $targets += $ScriptPath }
+    if ($Launcher -and (Test-Path -LiteralPath $Launcher)) { $targets += $Launcher }
+    if ($targets.Count -gt 0) {
+        $del = ($targets | ForEach-Object { "del /f /q `"$_`"" }) -join ' & '
+        Start-Process -FilePath 'cmd.exe' -ArgumentList "/c timeout /t 3 /nobreak >nul & $del" -WindowStyle Hidden
+        Write-Host '  Tool-ul de verificare se sterge automat.' -ForegroundColor DarkGray
+    }
+}
+Write-Host ''
+if (-not $AcceptConsent) { Read-Host '  Apasa Enter pentru a inchide' | Out-Null }
