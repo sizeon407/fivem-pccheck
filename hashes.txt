@@ -1,0 +1,2 @@
+# Lista de hash-uri de cheat-uri (SHA1 sau SHA256), cate unul pe linie: <hash>  <nume>
+# Adaugati cu: .\Add-CheatHash.ps1 -Path <fisier confiscat> -Name "<nume cheat>"
