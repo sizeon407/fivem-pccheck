@@ -10,7 +10,7 @@ Pune `PCCheck.ps1` pe un host al vostru (GitHub raw, site-ul serverului). Jucato
 lipeste comanda si apasa **Ctrl+Shift+Enter** (porneste ca Administrator):
 
 ```powershell
-powershell -NoP -EP Bypass -C "irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1 | iex"
+powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1)))"
 ```
 
 Scriptul ruleaza din memorie, deci nu exista fisier de sters. Jucatorul nu are o copie pe care sa o editeze inainte.
