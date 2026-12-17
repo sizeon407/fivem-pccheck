@@ -10,7 +10,7 @@ Pune `PCCheck.ps1` pe un host al vostru (GitHub raw, site-ul serverului). Jucato
 lipeste comanda si apasa **Ctrl+Shift+Enter** (porneste ca Administrator):
 
 ```powershell
-powershell -NoP -EP Bypass -C "irm https://HOSTUL-VOSTRU/PCCheck.ps1 | iex"
+powershell -NoP -EP Bypass -C "irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1 | iex"
 ```
 
 Scriptul ruleaza din memorie, deci nu exista fisier de sters. Jucatorul nu are o copie pe care sa o editeze inainte.
@@ -46,7 +46,7 @@ pe hostul vostru. Lista doar se **descarca**, nimic nu se trimite de pe PC-ul ju
 Scriptul nu vine cu hash-uri incluse: nu public hash-uri pe care nu le-am verificat.
 
 ```powershell
-powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://HOSTUL-VOSTRU/PCCheck.ps1))) -HashList https://HOSTUL-VOSTRU/hashes.txt"
+powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1))) -HashList https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/hashes.txt"
 ```
 
 ### Amprenta scriptului
