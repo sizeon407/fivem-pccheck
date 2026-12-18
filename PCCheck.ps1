@@ -3073,6 +3073,77 @@ Invoke-Section 'Hardware (DMA / spoofere de input)' {
             Add-Finding LOW 'Hardware' "$($items.Count) dispozitive PCIe disparute in acelasi minut" 'De obicei update de BIOS, schimbare de procesor/placa de baza sau resetare de setari: context, nu dovada.' $ev $lastRm
         }
     }
+    # ---- Deep PCIe identity check: a DMA firmware CLAIMS to be a common card (Realtek/Intel NIC,
+    # sound card, NVMe). What gives it away is what it cannot fake well:
+    #  - the real driver loads and fails (problem code 10/43...) because the FPGA is not that chip
+    #  - no board-vendor subsystem ID (real add-in/onboard devices carry ASUS/MSI/Gigabyte/... IDs)
+    #  - link speed of an Artix-7 card (PCIe Gen1/Gen2) on a device type that is never that slow
+    #  - disabled in Device Manager so it stays out of sight
+    $classNames = @{ 1 = 'stocare'; 2 = 'retea'; 3 = 'video'; 4 = 'multimedia/sunet'; 12 = 'USB/serial' }
+    foreach ($d in @($pci | Where-Object { $_.Present })) {
+        $id = [string]$d.InstanceId
+        $pp = @{}
+        try { Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_ProblemCode', 'DEVPKEY_PciDevice_BaseClass', 'DEVPKEY_PciDevice_SubClass', 'DEVPKEY_PciDevice_CurrentLinkSpeed', 'DEVPKEY_PciDevice_CurrentLinkWidth' -ErrorAction Stop | ForEach-Object { $pp[$_.KeyName -replace '^DEVPKEY_(Device_|PciDevice_)', ''] = $_.Data } } catch { }
+        $base = if ($null -ne $pp['BaseClass']) { [int]$pp['BaseClass'] } else { -1 }
+        if ($base -notin 1, 2, 3, 4) { continue }                    # endpoints a DMA card imitates; bridges/chipset functions excluded
+        $vd = if ($id -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $ven = if ($id -match '(?i)VEN_([0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $subVen = if ($id -match '(?i)SUBSYS_[0-9A-F]{4}([0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $name = if ($d.FriendlyName) { $d.FriendlyName } else { '(fara nume)' }
+        $kind = $classNames[$base]
+        $pc = if ($null -ne $pp['ProblemCode']) { [int]$pp['ProblemCode'] } else { 0 }
+        $gen = if ($pp['CurrentLinkSpeed']) { [int]$pp['CurrentLinkSpeed'] } else { 0 }
+        $width = if ($pp['CurrentLinkWidth']) { [int]$pp['CurrentLinkWidth'] } else { 0 }
+        $facts = "$vd SUBSYS-vendor=$subVen clasa=$kind link=$(if ($gen) { "Gen$gen x$width" } else { 'n/a' }) problema=$pc"
+        # every anomaly is a reason; one device with several independent ones is much stronger
+        $why = New-Object System.Collections.Generic.List[string]
+        if ($pc -in 10, 31, 39, 43, 52 -and $ven -match "^($knownVen)$") { $why.Add("Windows a incarcat driverul producatorului, dar dispozitivul nu raspunde (cod $pc): tipic pentru un firmware DMA care copiaza ID-ul unei placi reale fara sa fie acel cip") }
+        if ($subVen -eq '0000' -and $base -in 1, 2, 4) { $why.Add("nu are ID de producator al placii (SUBSYS 0000); placile reale de $kind poarta ID-ul ASUS/MSI/Gigabyte/... al placii") }
+        if ($base -eq 1 -and [int]$pp['SubClass'] -eq 8 -and $gen -ge 1 -and $gen -le 2) { $why.Add("NVMe la PCIe Gen$gen x${width}: un SSD NVMe real lucreaza la Gen3/Gen4, Gen1-2 este viteza placilor DMA Artix-7") }
+        if ($why.Count -gt 0) {
+            Add-Finding $(if ($why.Count -ge 2) { 'HIGH' } else { 'MEDIUM' }) 'Hardware' "Placa PCIe cu identitate suspecta ($kind): $name" ("Semne ($($why.Count)): " + ($why -join '; ') + '. O placa defecta/adaptor lent poate explica un singur semn; verificare fizica a sloturilor PCIe/M.2.') $facts
+        } elseif ($pc -eq 22) {
+            Add-Finding $(if ($ven -notmatch "^($knownVen)$") { 'MEDIUM' } else { 'LOW' }) 'Hardware' "Placa PCIe dezactivata manual: $name" "Dispozitiv $kind dezactivat din Device Manager. Asa se ascunde o placa DMA ca sa nu apara activa; de obicei insa e o placa de retea/Wi-Fi nefolosita. Cere sa arate de ce e dezactivata." $facts
+        }
+    }
+    # ---- PCIe cards first set up in the checked period (Kernel-PnP log keeps it even after removal)
+    try {
+        $newPci = @{}
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Kernel-PnP/Configuration'; Id = 400; StartTime = $Since } -MaxEvents 3000 -ErrorAction Stop | ForEach-Object {
+            $iid = [string]$_.Properties[0].Value
+            if ($iid -like 'PCI\*' -and -not $newPci.ContainsKey($iid)) { $newPci[$iid] = $_.TimeCreated }
+        }
+        foreach ($iid in $newPci.Keys) {
+            # event 400 also fires on driver UPDATES: keep only devices whose first install is in the period
+            $fi = (Get-DevDates $iid)['FirstInstallDate']
+            if ($fi -and $fi -lt $Since) { continue }
+            $dev = $all | Where-Object { $_.InstanceId -eq $iid } | Select-Object -First 1
+            $vd = if ($iid -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+            $ven = if ($iid -match '(?i)VEN_([0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+            $nm = if ($dev -and $dev.FriendlyName) { $dev.FriendlyName } else { '(necunoscut)' }
+            $stateTxt = if ($dev -and $dev.Present) { 'montat si acum' } else { 'NU mai e in PC' }
+            $sev = if ($ven -match "^($fpgaVen)$") { 'HIGH' } elseif ($ven -notmatch "^($knownVen)$") { 'MEDIUM' } else { 'INFO' }
+            Add-Finding $sev 'Hardware' "Dispozitiv PCIe configurat prima data recent: $nm" ("Windows l-a configurat pe {0:yyyy-MM-dd HH:mm} ({1}). O placa noua in PC in ultimele zile; impreuna cu alte semne DMA merita verificata fizic." -f $newPci[$iid], $stateTxt) "$vd ($stateTxt)" $newPci[$iid]
+        }
+    } catch { }
+
+    # ---- Video going OUT to a capture device: the AI-aimbot / DMA "fuser" setup sends the game
+    # picture to a second PC (capture card) or mixes the cheat's ESP into the monitor signal.
+    # The gaming PC then sees the capture box / fuser as a "monitor".
+    $rxCapture = '(?i)elgato|cam ?link|avermedia|live gamer|ezcap|ms2130|ms2109|macrosilicon|usb ?3?(\.0)? ?video|hdmi ?capture|capture|ultrastudio|magewell|fuser|dichen|hdmi ?mixer|splitter'
+    try {
+        Get-CimInstance -Namespace 'root\wmi' -ClassName WmiMonitorID -ErrorAction Stop | ForEach-Object {
+            $mn = (-join (@($_.UserFriendlyName) | Where-Object { $_ } | ForEach-Object { [char]$_ })).Trim()
+            $mf = (-join (@($_.ManufacturerName) | Where-Object { $_ } | ForEach-Object { [char]$_ })).Trim()
+            if ("$mn $mf" -match $rxCapture) {
+                Add-Finding MEDIUM 'Hardware' "Iesire video catre un dispozitiv de captura/mixare: $mn" 'PC-ul trimite imaginea catre o placa de captura sau un "fuser" vazut ca monitor. Asa functioneaza aimbot-ul AI pe al doilea PC si ESP-ul DMA suprapus pe monitor. Legitim la streamerii cu setup de 2 PC-uri: cere sa arate unde merge cablul.' "producator=$mf monitor=$mn"
+            }
+        }
+    } catch { }
+    foreach ($m in @($all | Where-Object { $_.InstanceId -like 'DISPLAY\*' -and $_.FriendlyName -match $rxCapture })) {
+        Add-Finding $(if ($m.Present) { 'MEDIUM' } else { 'LOW' }) 'Hardware' "Monitor/dispozitiv de captura $(if ($m.Present) { 'conectat' } else { 'conectat anterior' }): $($m.FriendlyName)" 'Dispozitiv de captura/mixare video vazut ca monitor (vezi mai sus).' (($m.InstanceId -split '\\')[1])
+    }
+
     if ($unknownVen.Count -gt 0) { Add-Finding INFO 'Hardware' "Dispozitive PCIe de la producatori neobisnuiti ($($unknownVen.Count))" 'Nu e o dovada (placi de captura, sunet, controlere RAID etc.), dar aici apare o placa DMA care nu se da drept un producator cunoscut.' (($unknownVen | Select-Object -Unique) -join ' || ') }
 
     # USB: present devices plus every device Windows remembers (Enum\USB keeps removed ones)
@@ -3302,7 +3373,7 @@ $reasons = @($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' -and $_.C
 $checklist = New-Object System.Collections.Generic.List[object]
 function Add-Check([string]$Text, [string]$Ref = '') {
     foreach ($c in $checklist) { if ($c.text -eq $Text) { return } }
-    if ($checklist.Count -lt 24) { $checklist.Add([pscustomobject]@{ text = $Text; ref = $Ref }) }
+    if ($checklist.Count -lt 24 -or $Text -like 'DMA*' -or $Text -like 'Compara sigiliul*') { $checklist.Add([pscustomobject]@{ text = $Text; ref = $Ref }) }
 }
 function Get-Subject([string]$Title) { $ix = $Title.LastIndexOf(': '); if ($ix -ge 0) { $Title.Substring($ix + 2) } else { $Title } }
 if (-not $isAdmin) { Add-Check 'Reia verificarea ca Administrator (Win+R, comanda, Ctrl+Shift+Enter). Fara admin rezultatul nu e valid.' }
@@ -3333,6 +3404,13 @@ foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' })) {
         'Hardware' { Add-Check "Cere Device Manager si identificarea dispozitivului: $subj." $f.Id }
         'GTA' { Add-Check "Cere deschiderea folderului GTA V si verifica fisierul $subj (data modificarii, de unde provine)." $f.Id }
     }
+}
+# DMA: software can only point at it; the proof is physical
+$dmaSigns = @($Findings | Where-Object { $_.Category -eq 'Hardware' -and $_.Severity -in 'HIGH', 'MEDIUM' })
+if ($dmaSigns.Count -gt 0) {
+    Add-Check "DMA ($($dmaSigns.Count) semne): cere camera pe carcasa DESCHISA - toate sloturile PCIe si M.2; o placa necunoscuta (de obicei verde/neagra, cu port USB-C) = placa DMA."
+    Add-Check 'DMA: cere sa arate spatele PC-ului - un cablu USB-C/USB care pleaca spre ALT calculator, sau un cablu HDMI/DP care trece printr-o cutie intermediara (fuser) inainte de monitor.'
+    Add-Check 'DMA: Device Manager > View > Show hidden devices > Network adapters, Sound, System devices, Storage controllers: cere explicatie pentru orice placa pe care nu o recunoaste.'
 }
 Add-Check 'Cere deschiderea Recycle Bin, sortat dupa data stergerii, si verifica executabilele/arhivele recente.'
 Add-Check 'Compara sigiliul din consola cu cel din raportul primit (sectiunea Integritate).'
