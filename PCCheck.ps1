@@ -149,7 +149,7 @@ namespace ReignPcCheck {
     public bool Ok; public int Error; public ulong JournalId; public long FirstUsn;
     public long NextUsn; public ulong MaxSize;
   }
-  public class UsnEntry { public string Name; public long TimeStamp; public uint Reason; public ulong FileRef; }
+  public class UsnEntry { public string Name; public long TimeStamp; public uint Reason; public ulong FileRef; public ulong ParentRef; }
   public class PrefetchInfo {
     public string ExeName; public int Version; public string Error;
     public List<long> RunTimes = new List<long>();
@@ -178,6 +178,40 @@ namespace ReignPcCheck {
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, byte[] outBuf, int outSize, out int returned, IntPtr ov);
+    [StructLayout(LayoutKind.Explicit, Size = 24)] struct FILE_ID_DESCRIPTOR { [FieldOffset(0)] public uint Size; [FieldOffset(4)] public int Type; [FieldOffset(8)] public long FileId; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle OpenFileById(SafeFileHandle hint, ref FILE_ID_DESCRIPTOR id, uint access, uint share, IntPtr sa, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder buf, uint size, uint flags);
+    static Dictionary<string, string> refCache = new Dictionary<string, string>();
+
+    // Folder path from an NTFS file reference (read-only open). The sequence number inside the
+    // reference makes a reused MFT slot fail instead of returning a wrong folder.
+    public static string ResolveFileRef(string letter, ulong fref) {
+      string key = letter + "|" + fref.ToString();
+      string cached;
+      if (refCache.TryGetValue(key, out cached)) return cached;
+      string res = null;
+      try {
+        using (SafeFileHandle root = CreateFileW(letter + ":\\", 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+          if (!root.IsInvalid) {
+            FILE_ID_DESCRIPTOR d = new FILE_ID_DESCRIPTOR(); d.Size = 24; d.Type = 0; d.FileId = (long)fref;
+            using (SafeFileHandle h = OpenFileById(root, ref d, 0x80, 7, IntPtr.Zero, 0x02000000)) {
+              if (!h.IsInvalid) {
+                StringBuilder sb = new StringBuilder(1024);
+                uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+                if (n > 0 && n < sb.Capacity) {
+                  string p = sb.ToString();
+                  if (p.StartsWith("\\\\?\\") && !p.StartsWith("\\\\?\\UNC\\")) res = p.Substring(4);
+                }
+              }
+            }
+          }
+        }
+      } catch { res = null; }
+      refCache[key] = res;
+      return res;
+    }
 
     public static List<WinInfo> GetTopWindows() {
       List<WinInfo> list = new List<WinInfo>();
@@ -544,15 +578,17 @@ namespace ReignPcCheck {
             int recLen = BitConverter.ToInt32(outb, pos);
             if (recLen <= 0 || pos + recLen > ret) break;
             ushort major = BitConverter.ToUInt16(outb, pos + 4);
-            long ts; uint reason; ushort nlen, noff; ulong fref;
+            long ts; uint reason; ushort nlen, noff; ulong fref, pref;
             if (major == 2) {
               fref = BitConverter.ToUInt64(outb, pos + 8);
+              pref = BitConverter.ToUInt64(outb, pos + 16);
               ts = BitConverter.ToInt64(outb, pos + 32);
               reason = BitConverter.ToUInt32(outb, pos + 40);
               nlen = BitConverter.ToUInt16(outb, pos + 56);
               noff = BitConverter.ToUInt16(outb, pos + 58);
             } else if (major == 3) {
               fref = BitConverter.ToUInt64(outb, pos + 8);
+              pref = BitConverter.ToUInt64(outb, pos + 24);
               ts = BitConverter.ToInt64(outb, pos + 48);
               reason = BitConverter.ToUInt32(outb, pos + 56);
               nlen = BitConverter.ToUInt16(outb, pos + 72);
@@ -567,7 +603,7 @@ namespace ReignPcCheck {
                 string key = fref.ToString() + "|" + lower;
                 if (seen.Add(key)) {
                   UsnEntry en = new UsnEntry();
-                  en.Name = name; en.TimeStamp = ts; en.Reason = reason; en.FileRef = fref;
+                  en.Name = name; en.TimeStamp = ts; en.Reason = reason; en.FileRef = fref; en.ParentRef = pref;
                   result.Add(en);
                   if (result.Count >= maxResults) return result;
                 }
@@ -1044,6 +1080,7 @@ function Get-DeletedSeverity([string]$Path) {
 # ---------------------------------------------------------------------------
 $ExecTraces = @{}
 $UsnDeleted = @{}   # lower-case file name -> deletion time (from the NTFS journal)
+$UsnDeletedPath = @{}   # lower-case file name -> full path of the deleted file (folder resolved from the journal)
 
 # FiveM play sessions (Start/End/Source), from CitizenFX logs + the running game.
 # Every timed execution is placed against them: before / during / after playing.
@@ -1718,6 +1755,8 @@ Invoke-Section 'Instalare FiveM (plugins, DLL proxy, mods)' {
                 if ($_.Extension -eq '.dll' -and "$($vi.ProductName) $($vi.FileDescription)" -match '(?i)ReShade') {
                     $sg = Get-Signer $_.FullName
                     Add-Finding MEDIUM 'FiveM' "ReShade activ in FiveM: $($_.Name)" ("DLL-ul se prezinta ca ReShade ($($vi.ProductName) $($vi.ProductVersion); semnatura: $($sg.Status) $($sg.Signer)). Se incarca in joc: de verificat daca serverul permite ReShade si ca e ReShade original (un cheat poate copia numele).") $_.FullName $_.LastWriteTime
+                } elseif ($_.Name -match '(?i)^NVE[^\\]*\.asi$' -and @(Get-ChildItem -LiteralPath (Join-Path $app 'mods') -Filter '*NVE*.rpf' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0) {
+                    Add-Finding MEDIUM 'FiveM' "Mod grafic NaturalVision Evolved: $($_.Name)" 'ASI-ul modului NVE, insotit de fisierele NVE din mods. Mod grafic cunoscut; se incarca in joc, deci de verificat daca serverul il permite (un cheat poate copia numele, dar ar lipsi fisierele NVE).' $_.FullName $_.LastWriteTime
                 } else {
                     Add-Finding HIGH 'FiveM' "Fisier in FiveM.app\plugins: $($_.Name)" 'Folderul plugins incarca DLL/ASI in joc (ReShade e singurul uz legit frecvent).' $_.FullName $_.LastWriteTime
                 }
@@ -2161,14 +2200,19 @@ if (-not $SkipUsn) {
             foreach ($e in $del) {
                 $when = [DateTime]::FromFileTime($e.TimeStamp)
                 $lk = $e.Name.ToLowerInvariant()
-                if (-not $UsnDeleted.ContainsKey($lk) -or $UsnDeleted[$lk] -lt $when) { $UsnDeleted[$lk] = $when }
+                $full = $e.Name
+                if ($e.Name -match '(?i)\.(exe|dll|sys|asi|ahk|lua|scr)$' -and $e.ParentRef) {
+                    $dir = [ReignPcCheck.Native]::ResolveFileRef($letter, $e.ParentRef)
+                    if ($dir) { $full = Join-Path $dir $e.Name }
+                }
+                if (-not $UsnDeleted.ContainsKey($lk) -or $UsnDeleted[$lk] -lt $when) { $UsnDeleted[$lk] = $when; if ($full -ne $e.Name) { $UsnDeletedPath[$lk] = $full } }
                 $kw = Find-Keyword $e.Name
                 if ($kw) {
-                    Add-Finding $kw.Severity 'Stergere' "Fisier sters: $($e.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind)) pe $($d.DeviceID)." $e.Name $when
+                    Add-Finding $kw.Severity 'Stergere' "Fisier sters: $($e.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind)) pe $($d.DeviceID)." $full $when
                 } elseif ($e.Name -match '(?i)\.pf$' -and $e.Name -notmatch '^(?i)(Layout|ReadyBoot)') {
                     $pfList.Add(('{0:yyyy-MM-dd HH:mm}  {1}' -f $when, $e.Name))
                 } elseif ($e.Name -match '(?i)\.(exe|sys|asi|ahk|lua)$') {
-                    $other.Add(('{0:yyyy-MM-dd HH:mm}  {1}' -f $when, $e.Name))
+                    $other.Add(('{0:yyyy-MM-dd HH:mm}  {1}' -f $when, $full))
                 }
             }
             if ($pfList.Count -gt 0) {
@@ -2487,9 +2531,12 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
     foreach ($t in $ExecTraces.Values) {
         $src = (@($t.Sources) | Sort-Object) -join ', '
         $isTimed = @($t.Sources | Where-Object { $timedSources -contains $_ }).Count -gt 0
+        $usnPath = $null
+        if (-not $t.Path -and $UsnDeletedPath.ContainsKey($t.Name.ToLowerInvariant())) { $usnPath = $UsnDeletedPath[$t.Name.ToLowerInvariant()]; $t.Path = $usnPath }
         $exists = if ($t.Path) { Test-Path -LiteralPath $t.Path } else { $null }
         $usnDel = $UsnDeleted[$t.Name.ToLowerInvariant()]
         $state = if ($exists -eq $true) { 'fisierul exista' } elseif ($exists -eq $false) { 'fisierul NU mai exista' } else { 'cale necunoscuta' }
+        if ($usnPath) { $state += '; folderul aflat din jurnalul NTFS' }
         if ($usnDel) { $state += ('; STERGERE confirmata in jurnalul NTFS la {0:yyyy-MM-dd HH:mm}' -f $usnDel) }
         if (($t.NetSent + $t.NetRecv) -gt 0) { $state += ('; trafic de retea {0:N1} MB (SRUM)' -f (($t.NetSent + $t.NetRecv) / 1MB)) }
         if ($t.FirstSeen) { $state += ('; prima aparitie in Amcache {0:yyyy-MM-dd HH:mm}' -f $t.FirstSeen) }
@@ -2598,6 +2645,8 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
 #  11. KERNEL DRIVERS
 # ============================================================================
 Invoke-Section 'Drivere kernel incarcate' {
+    $UserDrv = @{}
+    $HwVendorRx = '(?i)CPUID|Corsair|NZXT|ASUSTeK|Micro-Star|GIGA-BYTE|Gigabyte|ASRock|Razer|Logitech|SteelSeries|NVIDIA|Advanced Micro Devices|Intel Corporation|Noctua|Lian Li|Thermaltake|EVGA'
     $drv = @(Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Where-Object { $_.State -eq 'Running' })
     foreach ($d in $drv) {
         $path = ($d.PathName -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot
@@ -2607,7 +2656,16 @@ Invoke-Section 'Drivere kernel incarcate' {
         $kw = Find-Keyword "$($d.Name) $path"
         if ($kw) { Add-Finding $kw.Severity 'Kernel' "Driver suspect: $($d.Name)" "Potrivire '$($kw.Word)'." $path; continue }
         if (Test-UserWritablePath $path) {
-            Add-Finding HIGH 'Kernel' "Driver incarcat din folder de user: $($d.Name)" '' $path; continue
+            $UserDrv[$path.ToLowerInvariant()] = 1
+            $sg = Get-Signer $path
+            if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx) {
+                Add-Finding LOW 'Kernel' "Driver de monitorizare hardware: $($d.Name)" "Semnat valid de $($sg.Signer). Programele de monitorizare (HWMonitor, iCUE, NZXT CAM, utilitare de placa de baza) incarca driverul CPUID/hardware cu nume aleatoriu din ProgramData. De verificat ce program il foloseste." $path
+            } elseif ($sg.Status -eq 'Valid') {
+                Add-Finding MEDIUM 'Kernel' "Driver semnat incarcat din folder de user: $($d.Name)" "Semnat valid de $($sg.Signer), dar incarcat dintr-un folder in care poate scrie orice program. De verificat producatorul." $path
+            } else {
+                Add-Finding HIGH 'Kernel' "Driver incarcat din folder de user: $($d.Name)" "Semnatura: $($sg.Status)." $path
+            }
+            continue
         }
         $sig = Get-Signer $path
         if ($sig.Status -ne 'Valid' -and $sig.Status -ne 'Missing') {
@@ -2620,6 +2678,7 @@ Invoke-Section 'Drivere kernel incarcate' {
         if (-not $p -or $p.Type -notin 1, 2 -or -not $p.ImagePath) { return }
         $img = (([string]$p.ImagePath) -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot -replace '(?i)^system32', "$env:SystemRoot\System32"
         if (Test-UserWritablePath $img) {
+            if ($UserDrv.ContainsKey($img.ToLowerInvariant())) { return }   # already reported as a loaded driver
             $exists = Test-Path -LiteralPath $img
             $sev = if ($exists) { 'HIGH' } else { 'MEDIUM' }
             Add-Finding $sev 'Kernel' "Serviciu driver din folder de user: $($_.PSChildName)" ("Fisier exista: {0}" -f $exists) $img
