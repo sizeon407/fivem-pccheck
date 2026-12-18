@@ -953,6 +953,55 @@ function Find-Keyword([string]$Text) {
     $null
 }
 
+# ---- Origin check: a file named like a well-known program must be signed by its vendor ----
+# Cheat loaders are often renamed to AnyDesk.exe, Discord.exe, nvcontainer.exe ... A real copy
+# carries its vendor's signature; for deleted files the Amcache metadata (company/product) is used.
+$AmcacheMeta = @{}   # lower-case path -> Amcache text (name, original name, publisher, product)
+$KnownApps = @(
+    @{ Rx = '^anydesk$'; App = 'AnyDesk'; Vendor = 'AnyDesk Software|philandro' }
+    @{ Rx = '^teamviewer(_service|_desktop)?$'; App = 'TeamViewer'; Vendor = 'TeamViewer (GmbH|Germany)' }
+    @{ Rx = '^discord(ptb|canary)?$'; App = 'Discord'; Vendor = 'Discord Inc' }
+    @{ Rx = '^(chrome|googleupdate)$'; App = 'Google Chrome'; Vendor = 'Google' }
+    @{ Rx = '^msedge$'; App = 'Microsoft Edge'; Vendor = 'Microsoft' }
+    @{ Rx = '^(steam|steamwebhelper|steamservice)$'; App = 'Steam'; Vendor = 'Valve' }
+    @{ Rx = '^(nvcontainer|nvdisplay\.container|nvidia (app|share|overlay)|nvsphelper64)$'; App = 'NVIDIA'; Vendor = 'NVIDIA' }
+    @{ Rx = '^medal$'; App = 'Medal'; Vendor = 'Medal' }
+    @{ Rx = '^spotify$'; App = 'Spotify'; Vendor = 'Spotify' }
+    @{ Rx = '^epicgameslauncher$'; App = 'Epic Games'; Vendor = 'Epic Games' }
+    @{ Rx = '^firefox$'; App = 'Firefox'; Vendor = 'Mozilla' }
+    @{ Rx = '^brave$'; App = 'Brave'; Vendor = 'Brave' }
+    @{ Rx = '^zoom$'; App = 'Zoom'; Vendor = 'Zoom' }
+    @{ Rx = '^vlc$'; App = 'VLC'; Vendor = 'VideoLAN' }
+    @{ Rx = '^winrar$'; App = 'WinRAR'; Vendor = 'win\.rar|RARLAB' }
+    @{ Rx = '^(svchost|csrss|lsass|explorer|dwm|conhost|smss|wininit|winlogon|services|rundll32|taskhostw|runtimebroker|spoolsv|notepad|cmd)$'; App = 'Windows'; Vendor = 'Microsoft' }
+)
+function Test-Impersonation([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path) -or $Path -notmatch '(?i)\.exe$') { return $null }
+    $leaf = Split-Path $Path -Leaf
+    # "AnyDesk (1).exe", "AnyDesk_v8.0.exe", "anydesk-setup.exe" -> "anydesk"
+    $norm = ($leaf.ToLowerInvariant() -replace '\.exe$', '' -replace '\s*\(\d+\)$', '' -replace '[ _-]*v?\d[\d.]*$', '').Trim()
+    $app = $null
+    foreach ($a in $KnownApps) { if ($norm -match $a.Rx) { $app = $a; break } }
+    if (-not $app) { return $null }
+    if ($app.App -eq 'Windows' -and $Path -match '(?i)^[a-z]:\\windows\\') { return $null }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $sig = Get-Signer $Path
+        if ($sig.Status -eq 'Valid' -and $sig.Signer -match "(?i)$($app.Vendor)") { return $null }
+        $vi = $null; try { $vi = (Get-Item -LiteralPath $Path).VersionInfo } catch { }
+        # unsigned but the version info names the vendor (portable / test builds, e.g. Chrome for Testing): weaker
+        $metaOk = $sig.Status -ne 'HashMismatch' -and "$($vi.CompanyName) $($vi.ProductName)" -match "(?i)$($app.Vendor)"
+        return @{ App = $app.App; Basis = 'semnatura'; MetaOk = $metaOk; Got = "semnatura: $($sig.Status) $($sig.Signer); metadate: $($vi.CompanyName) / $($vi.ProductName) / $($vi.OriginalFilename)".Trim() }
+    }
+    $meta = $AmcacheMeta[$Path.ToLowerInvariant()]
+    if ($meta) {
+        # file names (Name / OriginalFileName) are not proof of origin: only the publisher text counts
+        $pub = ($meta -replace '(?i)\S+\.(exe|dll)', '').Trim()
+        if ($pub -match "(?i)$($app.Vendor)") { return $null }
+        if (-not $pub) { $meta += ' (fara editor/producator)' }
+        return @{ App = $app.App; Basis = 'Amcache'; Got = "metadate Amcache: $meta" }
+    }
+    @{ App = $app.App; Basis = 'none'; Got = '' }
+}
 function Test-UserWritablePath([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return $false }
     if ($Path -match '(?i)^[a-z]:\\(windows|program files|program files \(x86\))\\') { return $false }
@@ -1393,6 +1442,10 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
         }
         if ($path -and $path -match '^[A-Za-z]:\\' -and -not (Test-Path -LiteralPath $path)) {
             Add-Finding HIGH 'Proces' "Proces care ruleaza dintr-un fisier STERS: $name" 'Executabilul a fost sters de pe disc in timp ce programul ruleaza (tehnica de ascundere a loaderelor).' $path
+        }
+        $imp = Test-Impersonation $path
+        if ($imp -and $imp.Basis -eq 'semnatura' -and $imp.App -ne 'Windows') {
+            Add-Finding $(if ($imp.MetaOk) { 'MEDIUM' } else { 'HIGH' }) 'Proces' "Program deghizat activ: $name nu este $($imp.App)" "Procesul poarta numele lui $($imp.App), dar fisierul NU este semnat de producatorul lui ($($imp.Got)). Loaderele de cheat-uri sunt redenumite asa ca sa para programe legitime." $path
         }
         if ($sysNames -contains $name.ToLowerInvariant() -and $path -and $path -notmatch '(?i)^[a-z]:\\windows\\') {
             Add-Finding HIGH 'Proces' "Proces care imita un proces Windows: $name" 'Ruleaza din afara folderului Windows.' $path
@@ -2151,6 +2204,7 @@ Invoke-Section 'Istoric lung (Amcache cu SHA1, SRUM 30 zile + trafic, Jump Lists
             $kept = 0
             foreach ($r in $amRows) {
                 if ($r.Sha1) { $AmcacheSha1[$r.Sha1] = $r.Path }
+                if ($r.Text) { $AmcacheMeta[$r.Path.ToLowerInvariant()] = $r.Text }
                 # Name / original name / publisher / product: catches renamed cheats too
                 $kw = Find-Keyword "$($r.Path) $($r.Text)"
                 $recent = $r.Seen -and $r.Seen -ge $Since
@@ -2307,6 +2361,19 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
                 Add-Finding HIGH 'Executie' "Hash de cheat cunoscut: $($t.Name)" "Fisierul corespunde cu '$($KnownHashes[$hit])' din lista de hash-uri (detectie independenta de nume); $state. Surse: $src." "$label | $hit" $t.Last
                 $stats.reported++; continue
             }
+        }
+
+        # Origin: named like a known program but not made by its vendor
+        $imp = Test-Impersonation $t.Path
+        if ($imp -and $imp.Basis -ne 'none') {
+            Add-Finding $(if ($imp.MetaOk) { 'MEDIUM' } else { 'HIGH' }) 'Executie' "Program deghizat: $($t.Name) nu este $($imp.App)" "Fisierul poarta numele lui $($imp.App), dar NU provine de la producatorul lui ($($imp.Got)). Loaderele de cheat-uri sunt redenumite asa ca sa para programe legitime$(if ($imp.MetaOk) { ' (metadatele numesc producatorul, dar lipseste semnatura: poate fi o versiune portabila/de test inclusa de alta aplicatie - verifica folderul)' }); $state. Surse: $src." $ev $(if ($rel) { $rel.When } else { $t.Last })
+            $stats.reported++; continue
+        }
+        # only where loaders live (Downloads / Desktop / Temp / a stick or other drive), not app folders that update themselves
+        $looseSpot = $t.Path -match '(?i)\\(Downloads|Desktop|Documents)\\|\\Temp\\|^[d-z]:\\' -and $t.Path -notmatch '(?i)\\WindowsApps\\|\\Program Files'
+        if ($imp -and $exists -eq $false -and $looseSpot -and ($rel -or $usnDel)) {
+            Add-Finding MEDIUM 'Executie' "Program cu nume de $($imp.App), sters: originea nu poate fi verificata ($($t.Name))" "Fisierul a fost sters, iar Windows nu a pastrat editorul lui: nu se poate dovedi ca era $($imp.App) original. Cere instalarea oficiala a programului si compara SHA1 (din evidenta) cu cel al fisierului oficial; $state. Surse: $src." $ev $(if ($rel) { $rel.When } else { $t.Last })
+            $stats.reported++; continue
         }
 
         $kw = Find-Keyword $label
