@@ -7,4 +7,5 @@ if not exist "%~dp0PCCheck.ps1" (
   pause
   exit /b 1
 )
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0PCCheck.ps1" -Launcher "%~f0"
+set /p PCC_KEY=Cheia de la staff: 
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0PCCheck.ps1" -Launcher "%~f0" -Key "%PCC_KEY%"
