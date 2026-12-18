@@ -87,7 +87,8 @@ $CheatKeywords = @(
     'phantom-x', 'fivemcheat', 'fivem-cheat', 'fivem_cheat', 'fivemhack', 'fivem-hack',
     'aimbot', 'triggerbot', 'wallhack', 'esp-hack', 'hwid-spoof', 'hwidspoof', 'hwid_spoof',
     'lua-executor', 'luaexecutor', 'lua_executor', 'modmenu', 'mod-menu', 'mod_menu',
-    'cheatloader', 'cheat-loader', 'machomenu', 'macho-menu', 'susano'
+    'cheatloader', 'cheat-loader', 'machomenu', 'macho-menu', 'susano',
+    'bypassx', 'robrunaio', 'pcileech', 'memprocfs', 'leechcore', 'dma-cheat', 'dmacheat', 'kmbox', 'makcu'
 )
 # Tools commonly used to load / hide cheats (medium: legit uses exist)
 $ToolKeywords = @(
@@ -1393,6 +1394,31 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
     $vdb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
     if ($null -ne $vdb -and $vdb -eq 0) { Add-Finding LOW 'Kernel' 'Blocklist-ul de drivere vulnerabile este dezactivat' 'VulnerableDriverBlocklistEnable=0: Windows permite drivere semnate dar vulnerabile, folosite pentru incarcarea cheat-urilor kernel. Il opresc si unii utilizatori legitimi (drivere vechi RGB / fan control): context, nu dovada. Devine relevant impreuna cu un driver vulnerabil incarcat (sectiunea Kernel).' 'HKLM\SYSTEM\CurrentControlSet\Control\CI\Config' }
 
+    # Kernel cheats (kdmapper-based) need Memory Integrity / VBS / the hypervisor OFF, and keep them
+    # off with a policy + a boot-time script, so the user cannot turn them back on.
+    $dgPol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard' -ErrorAction SilentlyContinue
+    $forcedOff = @()
+    if ($dgPol) { foreach ($n in 'EnableVirtualizationBasedSecurity', 'HypervisorEnforcedCodeIntegrity') { if ($null -ne $dgPol.$n -and [int]$dgPol.$n -eq 0) { $forcedOff += "$n=0" } } }
+    $hvOff = @(foreach ($s in 'HvHost', 'vmcompute') { $st = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$s" -Name Start -ErrorAction SilentlyContinue).Start; if ($st -eq 4) { "$s=Disabled" } })
+    if ($forcedOff.Count -gt 0) {
+        $sev = if ($hvOff.Count -gt 0 -or ($null -ne $vdb -and $vdb -eq 0)) { 'HIGH' } else { 'MEDIUM' }
+        Add-Finding $sev 'Kernel' 'Memory Integrity / VBS fortate OPRITE prin politica' 'O politica de grup blocheaza Memory Integrity (HVCI) si VBS, astfel ca nu pot fi pornite din Windows Security. Pe un PC personal nu o pune nimeni legitim; este pasul prin care cheat-urile kernel (kdmapper) se asigura ca pot incarca drivere. Impreuna cu serviciile hypervisor dezactivate este semnatura unui "security reset" de cheat.' ("HKLM\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard " + (($forcedOff + $hvOff) -join ', '))
+    } elseif ($hvOff.Count -ge 2) {
+        Add-Finding LOW 'Kernel' 'Servicii hypervisor dezactivate' 'HvHost si vmcompute sunt dezactivate manual (implicit sunt Manual). Context: unele ghiduri de "optimizare FPS" o fac, dar si cheat-urile kernel.' ($hvOff -join ', ')
+    }
+    # Scripts/tasks that re-apply such a reset at every boot (any name)
+    $rxReset = '(?i)(DeviceGuard.{0,80}(EnableVirtualizationBasedSecurity|HypervisorEnforcedCodeIntegrity)|VulnerableDriverBlocklistEnable.{0,40}/d\s+0|hypervisorlaunchtype\s+off|vsmlaunchtype\s+off)'
+    $resetHits = New-Object System.Collections.Generic.List[string]
+    $scanRoots = @($env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA, $env:TEMP, (Join-Path $env:SystemRoot 'System32\Tasks')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+    foreach ($root in $scanRoots) {
+        $depth = if ($root -match '(?i)\\Tasks$') { 4 } else { 2 }
+        Get-ChildItem -LiteralPath $root -Recurse -Depth $depth -File -Force -ErrorAction SilentlyContinue | Where-Object { ($_.Extension -match '(?i)^\.(cmd|bat|ps1|vbs|reg)$' -or $root -match '(?i)\\Tasks$') -and $_.Length -lt 262144 -and $_.Name -notmatch '(?i)^(pcc_run_[0-9a-f]+|PCCheck)\.ps1$' -and $_.FullName -ne $ScriptPath } | ForEach-Object {
+            $txt = $null; try { $txt = [IO.File]::ReadAllText($_.FullName) } catch { }
+            if ($txt -and $txt -match $rxReset) { [void]$resetHits.Add(('{0} (modificat {1:yyyy-MM-dd HH:mm})' -f $_.FullName, $_.LastWriteTime)) }
+        }
+    }
+    if ($resetHits.Count -gt 0) { Add-Finding HIGH 'Kernel' 'Script care opreste protectiile kernel la fiecare pornire' 'Un script/task opreste Memory Integrity, VBS, hypervisor-ul sau blocklist-ul de drivere vulnerabile: pregatire pentru cheat-uri kernel. Programele legitime nu fac asa ceva.' ($resetHits -join ' || ') }
+
     # Hooks that Windows applies at every start of the game: IFEO Debugger / VerifierDlls on the
     # FiveM/GTA executables, AppInit_DLLs (a DLL loaded into every GUI program)
     $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
@@ -1516,6 +1542,8 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
             $act = switch ([int]$d.ThreatStatusID) { 1 { 'doar detectat' } 2 { 'curatat' } 3 { 'pus in carantina' } 4 { 'sters' } 5 { 'PERMIS de utilizator' } 6 { 'blocat' } 102 { 'carantina ESUATA' } 103 { 'stergere ESUATA' } 104 { 'permitere esuata' } 105 { 'abandonat' } 107 { 'blocare ESUATA' } default { "status $($d.ThreatStatusID)" } }
             $res = ("$res | actiune: $act").TrimStart(' |')
             $sev = 'MEDIUM'; if ((Find-Keyword "$($threat.ThreatName) $res") -or $threat.ThreatName -match '(?i)HackTool|GameHack|Cheat') { $sev = 'HIGH' }
+            # A malicious DRIVER dropped in a user folder = kernel cheat payload (mapped with kdmapper)
+            if (@($resAll | Where-Object { $_ -match '(?i)\.sys$' -and (Test-UserWritablePath $_) }).Count -gt 0) { $sev = 'HIGH' }
             Add-Finding $sev 'Defender' ("Detectie Defender: {0}" -f $threat.ThreatName) 'Defender a detectat un fisier in perioada verificata.' $res $d.InitialDetectionTime
         }
     } catch { $Notes.Add('Windows Defender indisponibil (alt antivirus sau serviciu oprit).') }
@@ -2778,14 +2806,109 @@ Invoke-Section 'Drivere kernel incarcate' {
 #  12. HARDWARE HINTS (DMA cards, Arduino-style input spoofers)
 # ============================================================================
 Invoke-Section 'Hardware (DMA / spoofere de input)' {
-    $devs = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object { $_.Status -eq 'OK' })
-    foreach ($d in $devs) {
-        $id = [string]$d.PNPDeviceID
-        $vidpid = if ($id -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}|VID_[0-9A-F]{4}&PID_[0-9A-F]{4})') { $Matches[1] } else { '' }
-        if ($id -match '(?i)^PCI\\VEN_10EE') { Add-Finding HIGH 'Hardware' 'Placa PCIe Xilinx (FPGA) detectata' 'Cardurile FPGA Xilinx sunt folosite pentru cheat-uri DMA (pot fi si echipament profesional).' "$($d.Name) [$vidpid]" }
-        elseif ($id -match '(?i)VID_(2341|2A03|1B4F|239A)&') { Add-Finding MEDIUM 'Hardware' "Placa Arduino/microcontroler conectata: $($d.Name)" 'Folosite pentru aimbot/macro prin emulare de mouse (kmbox/arduino). Poate fi hobby legitim.' $vidpid }
-        elseif ($id -match '(?i)VID_1A86&') { Add-Finding INFO 'Hardware' "Adaptor serial CH340: $($d.Name)" 'Prezent in multe dispozitive; uneori in kmbox.' $vidpid }
+    # How a DMA cheat works: an FPGA card (35T/75T, Squirrel, Screamer, Captain...) sits in a PCIe
+    # or M.2 slot of the GAMING PC and reads game memory over PCIe; a SECOND PC runs the cheat and
+    # gets the data through the card's USB-C port (FTDI FT601 chip). Nothing runs on the gaming PC,
+    # so the only traces here are the CARD itself (its PCIe identity, often spoofed as a network or
+    # sound card), the card being REMOVED before the check, and the FT601 port if it was ever
+    # plugged into this PC (flashing firmware / testing). Input spoofers (kmbox, Arduino Leonardo,
+    # Makcu) sit between mouse and PC and appear as a mouse plus a serial port.
+    $all = @(Get-PnpDevice -ErrorAction SilentlyContinue)
+    if ($all.Count -eq 0) { $all = @(Get-CimInstance Win32_PnPEntity -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ InstanceId = [string]$_.PNPDeviceID; FriendlyName = [string]$_.Name; Class = [string]$_.PNPClass; Status = [string]$_.Status; Present = $true } }) }
+    function Get-DevDates([string]$InstanceId) {
+        $v = @{}
+        try { Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_FirstInstallDate', 'DEVPKEY_Device_LastArrivalDate', 'DEVPKEY_Device_LastRemovalDate' -ErrorAction Stop | ForEach-Object { if ($_.Data -is [datetime]) { $v[$_.KeyName -replace '^DEVPKEY_Device_', ''] = $_.Data } } } catch { }
+        $v
     }
+    function Format-DevDates($v) { (@('FirstInstallDate', 'LastArrivalDate', 'LastRemovalDate') | Where-Object { $v[$_] } | ForEach-Object { '{0}={1:yyyy-MM-dd HH:mm}' -f ($_ -replace 'Date$', ''), $v[$_] }) -join ' ' }
+
+    # Vendors of normal PC parts (chipset, GPU, NIC, Wi-Fi, NVMe, USB/audio controllers, VMs)
+    $knownVen = '8086|1022|1002|10DE|10EC|1B21|14E4|14C3|168C|17CB|1B4B|144D|1987|15B7|1C5C|1344|2646|1CC1|1E0F|126F|1E4B|1BB1|1179|1912|104C|1106|1B73|1102|13F6|1AF4|15AD|1414|80EE|1D6A|12D8|1283|1217|1180|1A03|15B3|1E49|1D79|1CC4|1D97|1B85|1E95|1F40|1DBE|1BC0|1C58|1E3B|1C5F|10B5|1000|9005|103C|1028|17AA|1849|1458|1043|1462|19E5|1D17|1D94|1BB0|1E81'
+    $fpgaVen = '10EE|1172|1204|1556'   # Xilinx/AMD, Altera/Intel FPGA, Lattice, ... (pcileech default 10EE:0666)
+    $pci = @($all | Where-Object { $_.InstanceId -like 'PCI\*' })
+    $unknownVen = New-Object System.Collections.Generic.List[string]
+    $removedRecent = New-Object System.Collections.Generic.List[object]
+    foreach ($d in $pci) {
+        $id = [string]$d.InstanceId
+        $ven = if ($id -match '(?i)VEN_([0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $vd = if ($id -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') { $Matches[1].ToUpperInvariant() } else { '' }
+        $name = if ($d.FriendlyName) { $d.FriendlyName } else { '(fara nume)' }
+        if ($ven -match "^($fpgaVen)$") {
+            $dt = Get-DevDates $id
+            if ($d.Present) { Add-Finding HIGH 'Hardware' "Placa FPGA PCIe conectata: $name" 'Placile FPGA (Xilinx/Altera/Lattice) sunt hardware-ul folosit de cheat-urile DMA. Exista si utilizari profesionale (rare pe un PC de gaming): cere explicatie si verificare fizica a sloturilor PCIe/M.2.' "$vd $(Format-DevDates $dt)" }
+            else { Add-Finding HIGH 'Hardware' "Placa FPGA PCIe conectata anterior (acum scoasa): $name" 'Windows tine minte o placa FPGA (hardware tipic DMA) care a fost in PC si a fost scoasa.' "$vd $(Format-DevDates $dt)" $(if ($dt['LastRemovalDate']) { $dt['LastRemovalDate'] } else { $null }) }
+            continue
+        }
+        if ($ven -and $ven -notmatch "^($knownVen)$") { $unknownVen.Add("$name [$vd]$(if (-not $d.Present) { ' (scos)' })") }
+        if ($d.Present -and $d.Status -ne 'OK' -and $ven -and $ven -notmatch "^($knownVen)$") {
+            Add-Finding MEDIUM 'Hardware' "Dispozitiv PCIe necunoscut fara driver functional: $name" 'Producator PCIe neobisnuit, iar dispozitivul nu functioneaza in Windows. Firmware-urile DMA se dau drept placa de retea/sunet, dar de obicei fara driver functional. Verificare fizica: ce placa e in sloturile PCIe/M.2?' "$vd status=$($d.Status) clasa=$($d.Class)"
+        }
+        if (-not $d.Present) {
+            $dt = Get-DevDates $id
+            $rm = $dt['LastRemovalDate']
+            if ($rm -and $rm -ge $Since) { $removedRecent.Add([pscustomobject]@{ Name = $name; Id = $vd; Class = $d.Class; Removed = $rm; First = $dt['FirstInstallDate']; Dates = (Format-DevDates $dt) }) }
+        }
+    }
+    # A PCIe card removed in the checked period. Many devices removed at the same minute = BIOS
+    # update / CPU or motherboard change (context); one or two = a card taken out.
+    foreach ($grp in @($removedRecent | Group-Object { $_.Removed.ToString('yyyy-MM-dd HH:mm') })) {
+        $items = @($grp.Group)
+        $lastRm = ($items | Sort-Object Removed -Descending | Select-Object -First 1).Removed
+        $minsBefore = [int]($CheckStart - $lastRm).TotalMinutes
+        $ev = ($items | ForEach-Object { "$($_.Name) [$($_.Id)] clasa=$($_.Class) $($_.Dates)" }) -join ' || '
+        if ($items.Count -le 2) {
+            $newCard = @($items | Where-Object { $_.First -and $_.First -ge $Since }).Count -gt 0
+            $sev = if ($minsBefore -le 360 -and $newCard) { 'HIGH' } elseif ($minsBefore -le 360) { 'MEDIUM' } elseif ($newCard) { 'MEDIUM' } else { 'LOW' }
+            $det = "Dispozitiv PCIe scos din PC cu $minsBefore min inainte de verificare."
+            if ($newCard) { $det += ' Fusese montat pentru prima data tot in perioada verificata (placa adaugata si apoi scoasa).' }
+            $det += ' Asa dispare o placa DMA inainte de screenshare. Explicatii legitime: schimbare de placa video/Wi-Fi, dock Thunderbolt. Cere explicatie.'
+            Add-Finding $sev 'Hardware' "Placa PCIe scoasa recent: $($items[0].Name)" $det $ev $lastRm
+        } else {
+            Add-Finding LOW 'Hardware' "$($items.Count) dispozitive PCIe disparute in acelasi minut" 'De obicei update de BIOS, schimbare de procesor/placa de baza sau resetare de setari: context, nu dovada.' $ev $lastRm
+        }
+    }
+    if ($unknownVen.Count -gt 0) { Add-Finding INFO 'Hardware' "Dispozitive PCIe de la producatori neobisnuiti ($($unknownVen.Count))" 'Nu e o dovada (placi de captura, sunet, controlere RAID etc.), dar aici apare o placa DMA care nu se da drept un producator cunoscut.' (($unknownVen | Select-Object -Unique) -join ' || ') }
+
+    # USB: present devices plus every device Windows remembers (Enum\USB keeps removed ones)
+    $usbSeen = @{}
+    foreach ($d in @($all | Where-Object { $_.InstanceId -match '(?i)^(USB|HID)\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}' })) {
+        $vp = ([regex]::Match($d.InstanceId, '(?i)VID_[0-9A-F]{4}&PID_[0-9A-F]{4}')).Value.ToUpperInvariant()
+        if (-not $usbSeen.ContainsKey($vp)) { $usbSeen[$vp] = [pscustomobject]@{ Names = New-Object System.Collections.Generic.List[string]; Classes = New-Object System.Collections.Generic.List[string]; Present = $false; Ids = New-Object System.Collections.Generic.List[string] } }
+        $u = $usbSeen[$vp]
+        if ($d.FriendlyName) { [void]$u.Names.Add($d.FriendlyName) }
+        if ($d.Class) { [void]$u.Classes.Add([string]$d.Class) }
+        [void]$u.Ids.Add($d.InstanceId)
+        if ($d.Present) { $u.Present = $true }
+    }
+    $mcuVid = @{ '2341' = 'Arduino'; '2A03' = 'Arduino'; '1B4F' = 'SparkFun'; '239A' = 'Adafruit'; '16C0' = 'Teensy (PJRC)'; '2E8A' = 'Raspberry Pi Pico'; '303A' = 'Espressif ESP32'; '2886' = 'Seeed'; '1209' = 'pid.codes (hardware DIY)' }
+    foreach ($vp in $usbSeen.Keys) {
+        $u = $usbSeen[$vp]
+        $vid = $vp.Substring(4, 4)
+        $names = (($u.Names | Select-Object -Unique) -join ', ')
+        $isMouse = @($u.Classes | Where-Object { $_ -eq 'Mouse' }).Count -gt 0 -or $names -match '(?i)mouse'
+        $hasSerial = @($u.Classes | Where-Object { $_ -eq 'Ports' }).Count -gt 0 -or $names -match '(?i)\(COM\d+\)|serial'
+        $state = if ($u.Present) { 'conectat acum' } else { 'conectat anterior' }
+        if ($vp -match '^VID_0403&PID_601[EF]$') {
+            Add-Finding HIGH 'Hardware' "Cip FTDI FT601 (USB 3.0) $state" 'FT601 este portul de date al placilor DMA (Squirrel/Screamer/75T): pe el ajunge memoria jocului la al doilea PC. Pe PC-ul de gaming apare cand placa a fost legata la el (flash de firmware, test). Aproape inexistent in hardware obisnuit.' "$vp $names"
+        } elseif ($vp -match '^VID_0403&PID_6010$') {
+            Add-Finding LOW 'Hardware' "Adaptor FTDI FT2232H (JTAG) $state" 'Folosit si la programarea firmware-ului placilor DMA, dar si in multe kit-uri de dezvoltare: context.' "$vp $names"
+        } elseif ($mcuVid.ContainsKey($vid)) {
+            if ($isMouse) { Add-Finding $(if ($u.Present) { 'HIGH' } else { 'MEDIUM' }) 'Hardware' "Microcontroler $($mcuVid[$vid]) care se prezinta ca MOUSE ($state)" 'O placa de dezvoltare (Arduino Leonardo/Pro Micro, Teensy, Pico, ESP32) programata sa fie mouse este metoda clasica de aimbot/no-recoil prin hardware: cheat-ul trimite miscari prin ea ca sa para input real.' "$vp $names" }
+            else { Add-Finding MEDIUM 'Hardware' "Placa microcontroler $($mcuVid[$vid]) ($state)" 'Folosite pentru aimbot/macro prin emulare de mouse (kmbox/arduino). Poate fi hobby legitim.' "$vp $names" }
+        } elseif ($isMouse -and $hasSerial) {
+            Add-Finding MEDIUM 'Hardware' "Mouse care are si port serial ($state)" 'Acelasi dispozitiv USB apare ca mouse SI ca port COM: asa arata spooferele de input (kmbox B+, Makcu, Arduino cu VID de Logitech/Razer) prin care un cheat misca mouse-ul.' "$vp $names"
+        } elseif ($vid -eq '1A86' -and $u.Present) {
+            Add-Finding INFO 'Hardware' "Adaptor serial WCH (CH340/CH9350): $names" 'Prezent in multe dispozitive; si in kmbox B/B+.' $vp
+        }
+    }
+
+    # IOMMU / Kernel DMA protection: context for the staff (DMA cards need it off or unsupported)
+    try {
+        $dg = Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop
+        $dmaOk = @($dg.AvailableSecurityProperties) -contains 3
+        Add-Finding INFO 'Hardware' $(if ($dmaOk) { 'Protectie DMA (IOMMU) disponibila' } else { 'Protectie DMA (IOMMU / VT-d) indisponibila sau oprita din BIOS' }) $(if ($dmaOk) { 'Windows raporteaza IOMMU activ: unele placi DMA ieftine nu pot citi memoria cu IOMMU pornit.' } else { 'Multe PC-uri desktop o au oprita implicit; placile DMA functioneaza cel mai usor asa. Context, nu dovada.' }) ("AvailableSecurityProperties=" + (@($dg.AvailableSecurityProperties) -join ','))
+    } catch { }
+    Add-Finding INFO 'Hardware' 'Limita verificarii DMA' 'Un firmware DMA bun copiaza identitatea unei placi reale si nu lasa urme in Windows; cheat-ul ruleaza pe alt PC. Daca exista suspiciune: cere sa vada sloturile PCIe/M.2 (camera/poza cu carcasa deschisa) si un cablu USB-C care iese din PC catre alt calculator.' ''
 }
 
 # ============================================================================
@@ -2820,7 +2943,7 @@ try {
     $defHits = @($Findings | Where-Object { $_.Category -eq 'Defender' -and $_.Title -like 'Detectie Defender:*' })
     $byName = @{}
     foreach ($d in $defHits) {
-        $leaf = ($d.Evidence -split '[\\/]')[-1].Trim()
+        $leaf = ((($d.Evidence -split '[;|]')[0]) -split '[\\/]')[-1].Trim()
         if ($leaf -match '(?i)\.(exe|dll|sys|scr|bat|ps1)$') {
             if (-not $byName.ContainsKey($leaf.ToLowerInvariant())) { $byName[$leaf.ToLowerInvariant()] = New-Object System.Collections.Generic.List[string] }
             [void]$byName[$leaf.ToLowerInvariant()].Add(($d.Title -replace '^Detectie Defender:\s*', ''))
