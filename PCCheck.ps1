@@ -1277,8 +1277,16 @@ Write-Host '   - documente deschise: din Jump Lists se extrag DOAR cai de execut
 Write-Host '   - NU trimite nimic pe internet. Raportul ramane doar pe Desktop-ul tau.'
 Write-Host ''
 if (-not $AcceptConsent) {
-    $answer = Read-Host '  Scrie DA pentru a accepta verificarea'
-    if ($answer -notmatch '^(?i)(da|yes|y)$') { Write-Host '  Verificare anulata.' -ForegroundColor Yellow; return }
+    # Tolerant answer (spaces, punctuation, "Da", "ok"); asks again instead of cancelling on a typo
+    $accepted = $false
+    for ($try = 1; $try -le 3 -and -not $accepted; $try++) {
+        $answer = [string](Read-Host '  Scrie DA si apasa Enter pentru a accepta verificarea (NU pentru a renunta)')
+        $a = ($answer -replace '[^A-Za-z]', '').ToLowerInvariant()
+        if ($a -in 'da', 'd', 'yes', 'y', 'ok', 'accept', 'accepta', 'accept') { $accepted = $true }
+        elseif ($a -in 'nu', 'n', 'no') { break }
+        else { Write-Host "  Raspuns neinteles: '$answer'. Scrie DA (sau NU)." -ForegroundColor Yellow }
+    }
+    if (-not $accepted) { Write-Host '  Verificare anulata: consimtamantul nu a fost dat.' -ForegroundColor Yellow; Start-Sleep -Seconds 10; return }
 }
 Write-Host ''
 
