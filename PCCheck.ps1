@@ -2910,6 +2910,107 @@ Invoke-Section 'Drivere kernel incarcate' {
 # ============================================================================
 #  12. HARDWARE HINTS (DMA cards, Arduino-style input spoofers)
 # ============================================================================
+# ============================================================================
+#  12a. STEALTH TECHNIQUES - what a careful cheat does to leave no file behind:
+#  runs from memory through PowerShell, hides its DLL next to a signed program
+#  (sideloading), spoofs the network identity, moves the clock, runs from a USB
+#  stick that is pulled out before the check. Only names, times and matches are
+#  reported, never script text, file contents or the MAC address itself.
+# ============================================================================
+Invoke-Section 'Tehnici de ascundere (cod din memorie, DLL sideloading, spoofere, stick USB)' {
+    # -- 1. Code run from memory: PowerShell logs the script blocks that WINDOWS itself rates as
+    #       suspicious (4104, Warning) by default, even when script logging is off. Such a block
+    #       that also names a cheat / cheat tool = a loader run without any .exe on disk.
+    #       (No API-name list here on purpose: Windows already did that rating.)
+    try {
+        $blocks = @{}
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; Level = 3; StartTime = $Since } -MaxEvents 2000 -ErrorAction Stop | ForEach-Object {
+            $sid = [string]$_.Properties[3].Value
+            if (-not $blocks.ContainsKey($sid)) { $blocks[$sid] = [pscustomobject]@{ Text = New-Object System.Text.StringBuilder; Path = [string]$_.Properties[4].Value; When = $_.TimeCreated } }
+            [void]$blocks[$sid].Text.Append([string]$_.Properties[2].Value)
+            if ($_.TimeCreated -lt $blocks[$sid].When) { $blocks[$sid].When = $_.TimeCreated }
+        }
+        $memHits = New-Object System.Collections.Generic.List[object]
+        foreach ($b in $blocks.Values) {
+            $txt = $b.Text.ToString()
+            # this check's own blocks (its signature lists name cheats): by file and by marker
+            if ($b.Path -match '(?i)\\(pcc_run_[0-9a-f]+|PCCheck)\.ps1$' -or $txt -match 'ReignPcCheck|ReigN FiveM PC Check') { continue }
+            $kw = Find-Keyword $txt
+            if ($kw -and $kw.Kind -in 'cheat', 'tool') {
+                $memHits.Add([pscustomobject]@{ When = $b.When; Sev = $(if ($kw.Kind -eq 'cheat') { 'HIGH' } else { 'MEDIUM' }); Kw = "$($kw.Word) ($($kw.Kind))"; Src = $(if ($b.Path) { $b.Path } else { 'cod lipit/descarcat direct in memorie (fara fisier)' }) })
+            }
+        }
+        foreach ($m in @($memHits | Sort-Object When -Descending | Select-Object -First 10)) {
+            Add-Finding $m.Sev 'Injectie' 'Script PowerShell suspect cu nume de cheat (rulat din memorie)' "Windows a marcat singur acest script ca suspect, iar el contine '$($m.Kw)'. Asa ruleaza loaderele care nu lasa niciun .exe pe disc. Textul scriptului NU este inclus in raport." "sursa: $($m.Src)" $m.When
+        }
+        Add-Finding INFO 'Injectie' 'Log PowerShell analizat' "$($blocks.Count) blocuri marcate suspecte de Windows in perioada verificata; $($memHits.Count) legate de cheat-uri/unelte."
+    } catch { $Notes.Add('Logul PowerShell/Operational nu a putut fi citit.') }
+
+    # -- 2. DLL sideloading: a signed program + a DLL with a system name next to it in a user
+    #       folder. Windows loads the local DLL first, so the cheat runs inside a signed process.
+    $sideNames = '(?i)^(version|winmm|dxgi|d3d9|d3d10|d3d11|d3d12|dinput8|xinput1_3|xinput1_4|xinput9_1_0|winhttp|wininet|uxtheme|cryptbase|wtsapi32|userenv|profapi|dwmapi|iphlpapi|msimg32|hid|cryptsp|secur32|mswsock|dsound|wer|amsi)\.dll$'
+    $sideRoots = @((Join-Path $env:USERPROFILE 'Downloads'), (Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Documents'), $env:TEMP, $env:APPDATA, $env:LOCALAPPDATA, $env:ProgramData) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+    $sideSeen = @{}
+    foreach ($root in $sideRoots) {
+        $depth = if ($root -match '(?i)AppData|ProgramData') { 3 } else { 4 }
+        Get-ChildItem -LiteralPath $root -Recurse -Depth $depth -Filter '*.dll' -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $sideNames -and $_.FullName -notmatch '(?i)\\FiveM\\FiveM\.app\\|\\WindowsApps\\|\\Microsoft\\(Edge|Teams|OneDrive)\\|\\NVIDIA Corporation\\|\\Packages\\|\\steamapps\\' } | ForEach-Object {
+            $dll = $_
+            if ($sideSeen.ContainsKey($dll.FullName.ToLowerInvariant())) { return }
+            $sideSeen[$dll.FullName.ToLowerInvariant()] = 1
+            $exes = @(Get-ChildItem -LiteralPath $dll.DirectoryName -Filter '*.exe' -File -Force -ErrorAction SilentlyContinue)
+            if ($exes.Count -eq 0) { return }
+            $sg = Get-Signer $dll.FullName
+            if ($sg.Status -eq 'Valid' -and $sg.Signer -match '(?i)Microsoft') { return }    # Microsoft redistributable copy
+            $vi = $null; try { $vi = $dll.VersionInfo } catch { }
+            if ("$($vi.ProductName) $($vi.FileDescription)" -match '(?i)ReShade') { return }   # reported by the FiveM section when it matters
+            $signedHost = @($exes | Where-Object { (Get-Signer $_.FullName).Status -eq 'Valid' } | Select-Object -First 1)
+            $kw = Find-Keyword "$($dll.FullName) $($vi.ProductName) $($vi.FileDescription) $($vi.OriginalFilename)"
+            # HIGH only with a cheat/tool match: many games ship their own unsigned helper DLLs
+            $sev = if ($kw) { 'HIGH' } elseif ($signedHost.Count -gt 0 -and $sg.Status -ne 'Valid') { 'MEDIUM' } else { 'LOW' }
+            $hostTxt = if ($signedHost.Count -gt 0) { "langa programul semnat $($signedHost[0].Name)" } else { "langa $($exes[0].Name)" }
+            Add-Finding $sev 'Injectie' "DLL cu nume de sistem langa un program (sideloading): $($dll.Name)" "Windows incarca acest $($dll.Name) in locul celui din System32 cand porneste programul din acelasi folder ($hostTxt). Metoda prin care un cheat ruleaza ascuns intr-un proces semnat. Semnatura DLL: $($sg.Status) $($sg.Signer); descriere: $($vi.FileDescription) / $($vi.ProductName)." $dll.FullName $dll.LastWriteTime
+        }
+    }
+
+    # -- 3. Network identity spoofing: a MAC address forced in the network card settings
+    $nicClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+    Get-ChildItem -LiteralPath $nicClass -ErrorAction SilentlyContinue | ForEach-Object {
+        $q = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+        if ($q -and "$($q.NetworkAddress)".Trim() -and "$($q.DriverDesc)" -notmatch '(?i)virtual|hyper-v|vmware|virtualbox|tap-|wintun|wireguard|loopback') {
+            Add-Finding MEDIUM 'Anti-forensic' "Adresa MAC schimbata manual: $($q.DriverDesc)" 'Placa de retea foloseste o adresa MAC setata de mana (NetworkAddress), nu cea din fabrica. Spooferele de HWID fac asta ca un cont banat sa nu fie recunoscut. Adresa nu este inclusa in raport.' "$nicClass\$($_.PSChildName) NetworkAddress=<setat>"
+        }
+    }
+
+    # -- 4. Clock moved: changing the time hides when a program ran / was deleted
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 1; StartTime = $Since } -ErrorAction Stop | ForEach-Object {
+            $x = [xml]$_.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = $n.'#text' }
+            if (-not $d['OldTime'] -or -not $d['NewTime']) { return }
+            $old = [datetime]::Parse($d['OldTime']).ToUniversalTime(); $new = [datetime]::Parse($d['NewTime']).ToUniversalTime()
+            $delta = ($new - $old).TotalMinutes
+            if ([math]::Abs($delta) -lt 10) { return }                                   # normal NTP corrections
+            if ($BootTime -and $_.TimeCreated -lt $BootTime.AddMinutes(5)) { return }    # RTC fix at boot
+            $sev = if ($delta -lt 0 -or [math]::Abs($delta) -ge 60) { 'MEDIUM' } else { 'LOW' }
+            Add-Finding $sev 'Anti-forensic' 'Ora sistemului mutata manual' ("Ceasul a fost mutat cu {0:N0} minute ({1}). Schimbarea orei falsifica momentul in care au rulat sau au fost sterse programele; uneori e doar un fus orar gresit corectat de user." -f $delta, $(if ($delta -lt 0) { 'inapoi' } else { 'inainte' })) ("{0:yyyy-MM-dd HH:mm:ss} -> {1:yyyy-MM-dd HH:mm:ss} (UTC)" -f $old, $new) $_.TimeCreated
+        }
+    } catch { }
+
+    # -- 5. Run from a USB stick and pull it out before the check
+    $sticks = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'USBSTOR\*' -and -not $_.Present })
+    foreach ($s in $sticks) {
+        $rm = $null
+        try { $rm = (Get-PnpDeviceProperty -InstanceId $s.InstanceId -KeyName 'DEVPKEY_Device_LastRemovalDate' -ErrorAction Stop).Data } catch { }
+        if (-not ($rm -is [datetime]) -or $rm -lt $Since) { continue }
+        $mins = [int]($CheckStart - $rm).TotalMinutes
+        $fromStick = @($Findings | Where-Object { $_.Category -eq 'Executie' -and $_.Evidence -match '(?i)^[d-z]:\\' })
+        $sev = if ($mins -le 120 -and $fromStick.Count -gt 0) { 'HIGH' } elseif ($mins -le 120) { 'MEDIUM' } else { 'INFO' }
+        $det = "Stick/disc USB scos cu $mins min inainte de verificare."
+        if ($fromStick.Count -gt 0) { $det += " Exista programe rulate de pe alte unitati (D:-Z:): $(@($fromStick | Select-Object -First 3 | ForEach-Object { $_.Title }) -join '; ')." }
+        $det += ' Un cheat rulat de pe stick nu ramane pe PC; cere sa conecteze stick-ul si sa arate ce contine.'
+        Add-Finding $sev 'Fisiere' "Stick USB scos recent: $($s.FriendlyName)" $det ('scos la {0:yyyy-MM-dd HH:mm}' -f $rm) $rm
+    }
+}
+
 Invoke-Section 'Hardware (DMA / spoofere de input)' {
     # How a DMA cheat works: an FPGA card (35T/75T, Squirrel, Screamer, Captain...) sits in a PCIe
     # or M.2 slot of the GAMING PC and reads game memory over PCIe; a SECOND PC runs the cheat and
