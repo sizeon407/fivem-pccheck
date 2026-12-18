@@ -111,6 +111,11 @@ $DriverMedium = @('gdrv.sys', 'rtcore64.sys', 'mhyprot2.sys', 'mhyprot.sys', 'as
     'asrdrv101.sys', 'winring0x64.sys', 'eneio64.sys', 'ntiolib_x64.sys', 'atillk64.sys',
     'physmem.sys', 'amifldrv64.sys', 'bs_def64.sys', 'winio64.sys', 'kprocesshacker.sys',
     'systeminformer.sys', 'procexp152.sys')
+# Signers of hardware / monitoring software that ship (sometimes vulnerable) kernel drivers
+$HwVendorRx = '(?i)CPUID|Corsair|NZXT|ASUSTeK|Micro-Star|GIGA-BYTE|Gigabyte|ASRock|Razer|Logitech|SteelSeries|NVIDIA|Advanced Micro Devices|Intel Corporation|Noctua|Lian Li|Thermaltake|EVGA'
+# Drivers that legit games / tools install and remove by themselves (anti-cheats, GPU installers,
+# hardware info tools): installed-then-gone is their normal behaviour, not a cleanup
+$LegitTempDriverRx = '(?i)^(BEDaisy|BEService|BattlEye.*|EasyAntiCheat.*|EAAntiCheat.*|vgk|vgc|FACEIT.*|ESEADriver\d*|xhunter1|PnkBstr[ABK]|npptNT\d*|GameGuard.*|AmdTools64|AMD Special Tools Driver|cpuz\d+|cpuz\d+_x64|HWiNFO.*|GPU-?Z.*|ALSysIO.*|AsIO\d*|NVIDIA .*|nvlddmkm|amdkmdag|igfx.*)$'
 
 # Signers treated as trusted overlay / recording vendors
 $TrustedSigners = @('Microsoft', 'NVIDIA', 'Advanced Micro Devices', 'AMD ', 'Intel',
@@ -1039,6 +1044,13 @@ function Test-Impersonation([string]$Path, [string]$FilePath = '') {
         $vi = $null; try { $vi = (Get-Item -LiteralPath $FilePath).VersionInfo } catch { }
         # unsigned but the version info names the vendor (portable / test builds, e.g. Chrome for Testing): weaker
         $metaOk = $sig.Status -ne 'HashMismatch' -and "$($vi.CompanyName) $($vi.ProductName)" -match "(?i)$($app.Vendor)"
+        # Official builds Google ships UNSIGNED (Chrome for Testing / Chromium used by Puppeteer,
+        # Playwright, app thumbnailers): accept only with the full browser next to it (a renamed
+        # loader does not come with chrome.dll + chrome_elf.dll + resources.pak)
+        if ($metaOk -and "$($vi.ProductName)" -match '(?i)^(Google Chrome for Testing|Chromium)$') {
+            $d = Split-Path $FilePath -Parent
+            if ((Test-Path -LiteralPath (Join-Path $d 'chrome.dll')) -and (Test-Path -LiteralPath (Join-Path $d 'chrome_elf.dll')) -and (Test-Path -LiteralPath (Join-Path $d 'resources.pak'))) { return $null }
+        }
         return @{ App = $app.App; Basis = 'semnatura'; MetaOk = $metaOk; Got = "semnatura: $($sig.Status) $($sig.Signer); metadate: $($vi.CompanyName) / $($vi.ProductName) / $($vi.OriginalFilename)".Trim() }
     }
     $meta = $AmcacheMeta[$Path.ToLowerInvariant()]
@@ -1079,6 +1091,23 @@ function Test-AppUpdated([string]$Path) {
 }
 
 # Severity for an executable that ran and no longer exists (no signature match)
+# A vulnerable-but-legit driver (MSI NTIOLib, WinRing0...) is normal when it is the one its own
+# hardware program installed: signed by a hardware vendor and loaded from that program's folder.
+function Get-VulnDriverVerdict([string]$Path) {
+    $p = (($Path -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot) -replace '(?i)^system32', "$env:SystemRoot\System32"
+    $r = [pscustomobject]@{ Legit = $false; Signer = ''; Folder = ''; Why = '' }
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $r.Why = 'Fisierul nu mai exista.'; return $r }
+    $sg = Get-Signer $p
+    $r.Signer = $sg.Signer
+    $inProgram = $p -match '(?i)^[a-z]:\\Program Files( \(x86\))?\\([^\\]+)'
+    if ($inProgram) { $r.Folder = $Matches[2] }
+    if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx -and $inProgram) { $r.Legit = $true }
+    elseif ($sg.Status -ne 'Valid') { $r.Why = "Semnatura: $($sg.Status)." }
+    elseif (-not $inProgram) { $r.Why = "Semnat de $($sg.Signer), dar NU e in folderul unui program instalat." }
+    else { $r.Why = "Semnat de $($sg.Signer) (nu e producator de hardware)." }
+    $r
+}
+
 function Get-DeletedSeverity([string]$Path) {
     if ($Path -match '(?i)\\Users\\[^\\]+\\(Downloads|Desktop|Documents|OneDrive[^\\]*)\\' -or $Path -match '(?i)^[a-z]:\\[^\\]+$') { return 'MEDIUM' }
     'LOW'
@@ -1593,11 +1622,21 @@ Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
             $isDriver = $lowImg -match '\.sys'
             $cleanImg = $img -replace '^\\\?\?\\', ''
             if (-not $hit -and $isDriver -and (Test-UserWritablePath $cleanImg)) { $hit = 'HIGH' }
+            $legitTemp = $svc -match $LegitTempDriverRx -or ((Split-Path $cleanImg -Leaf) -replace '\.sys$', '') -match $LegitTempDriverRx
+            if ($hit -eq 'MEDIUM' -and -not $kw) {
+                $vs = Get-VulnDriverVerdict $cleanImg
+                if ($vs.Legit) {
+                    Add-Finding LOW 'Kernel' "Driver vulnerabil al unui program hardware instalat: $svc" "Semnat valid de $($vs.Signer), din folderul programului ($($vs.Folder)): programul il reinstaleaza la pornire. Cheat-urile kernel pot abuza acelasi driver, de aceea apare ca context." $img $e.TimeCreated
+                    continue
+                }
+            }
             if ($hit) {
                 Add-Finding $hit 'Kernel' "Serviciu/driver instalat: $svc" 'Instalare de driver/serviciu suspect in perioada verificata (metoda tipica de incarcare a cheat-urilor kernel).' $img $e.TimeCreated
             } elseif ($isDriver) {
                 $exists = Test-Path -LiteralPath (($cleanImg -replace '(?i)^\\SystemRoot', $env:SystemRoot) -replace '(?i)^system32', "$env:SystemRoot\System32")
-                if (-not $exists) {
+                if (-not $exists -and $legitTemp) {
+                    Add-Finding INFO 'Kernel' "Driver de anticheat/utilitar instalat temporar: $svc" 'Anti-cheat-urile (BattlEye, EasyAntiCheat, Vanguard...) si installerele de drivere isi instaleaza si apoi scot singure driverul: comportament normal.' $img $e.TimeCreated
+                } elseif (-not $exists) {
                     Add-Finding MEDIUM 'Kernel' "Driver instalat apoi sters: $svc" 'Driverul a fost instalat in perioada verificata, dar fisierul nu mai exista.' $img $e.TimeCreated
                 } else {
                     Add-Finding INFO 'Kernel' "Driver instalat recent: $svc" '' $img $e.TimeCreated
@@ -2711,6 +2750,8 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
         if ($isTimed) {
             if ($exists -eq $false -and (Test-UserWritablePath $t.Path) -and -not (Test-AppUpdated $t.Path)) {
                 $sev = Get-DeletedSeverity $t.Path
+                # An installer / updater deleted after use, not run around a FiveM session: everyday behaviour
+                if (-not $rel -and $t.Name -match $InstallerNames) { $sev = 'LOW'; $state += '; nume de installer (de obicei sters dupa instalare)' }
                 $title = "Rulat apoi sters: $($t.Name)"
                 if ($rel) {
                     $title = if ($rel.Kind -eq 'during') { "Rulat in timpul FiveM, apoi sters: $($t.Name)" } else { "Rulat inainte de FiveM, apoi sters: $($t.Name)" }
@@ -2762,13 +2803,17 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
 # ============================================================================
 Invoke-Section 'Drivere kernel incarcate' {
     $UserDrv = @{}
-    $HwVendorRx = '(?i)CPUID|Corsair|NZXT|ASUSTeK|Micro-Star|GIGA-BYTE|Gigabyte|ASRock|Razer|Logitech|SteelSeries|NVIDIA|Advanced Micro Devices|Intel Corporation|Noctua|Lian Li|Thermaltake|EVGA'
     $drv = @(Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Where-Object { $_.State -eq 'Running' })
     foreach ($d in $drv) {
         $path = ($d.PathName -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot
         $file = (Split-Path $path -Leaf).ToLowerInvariant()
         if ($DriverHigh -contains $file) { Add-Finding HIGH 'Kernel' "Driver de cheat/mapper incarcat: $file" 'Driver folosit pentru incarcarea cheat-urilor kernel.' $path; continue }
-        if ($DriverMedium -contains $file) { Add-Finding MEDIUM 'Kernel' "Driver vulnerabil incarcat: $file" 'Driver legit dar abuzat frecvent de cheat-uri (verifica daca userul are soft RGB/OC care il foloseste).' $path; continue }
+        if ($DriverMedium -contains $file) {
+            $vs = Get-VulnDriverVerdict $path
+            if ($vs.Legit) { Add-Finding LOW 'Kernel' "Driver vulnerabil al unui program hardware: $file" "Semnat valid de $($vs.Signer) si incarcat din folderul programului ($($vs.Folder)): driverul lui de RGB/OC/monitorizare. Cheat-urile kernel pot abuza acelasi driver, de aceea apare ca context." $path }
+            else { Add-Finding MEDIUM 'Kernel' "Driver vulnerabil incarcat: $file" "Driver legit dar abuzat frecvent de cheat-uri. $($vs.Why) Verifica ce program il foloseste." $path }
+            continue
+        }
         $kw = Find-Keyword "$($d.Name) $path"
         if ($kw) { Add-Finding $kw.Severity 'Kernel' "Driver suspect: $($d.Name)" "Potrivire '$($kw.Word)'." $path; continue }
         if (Test-UserWritablePath $path) {
@@ -2960,7 +3005,12 @@ try {
         $detail += ' Un program legitim (de ex. AnyDesk original) nu este detectat ca troian: numele unei aplicatii cunoscute pe un loader este o deghizare frecventa. De cautat hash-ul SHA1 pe VirusTotal.'
         $ev = (($runs | ForEach-Object { $_.Evidence }) | Sort-Object -Unique) -join ' || '
         $last = ($runs | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
-        $Findings.Add([pscustomobject]@{ Severity = 'HIGH'; Category = 'Executie'; Title = "Program detectat ca malware si rulat: $name"; Detail = $detail; Evidence = $ev; When = $last })
+        # the execution rows are now part of this finding: keep their details, drop the duplicates
+        $srcTxt = @($runs | ForEach-Object { if ($_.Detail -match 'Surse: ([^.]+)\.') { $Matches[1] -split ',\s*' } } | Sort-Object -Unique)
+        if ($srcTxt.Count -gt 0) { $detail += " Surse executie: $($srcTxt -join ', ')." }
+        foreach ($x in $runs) { [void]$Findings.Remove($x) }
+        $shown = ((($runs[0].Evidence -split ' \| ')[0]) -split '[\\/]')[-1]
+        $Findings.Add([pscustomobject]@{ Severity = 'HIGH'; Category = 'Executie'; Title = "Program detectat ca malware si rulat: $shown"; Detail = $detail; Evidence = $ev; When = $last })
     }
 
     # 2. Deleted shortly before the check (USN time in the detail)
@@ -3010,12 +3060,15 @@ try {
         $Findings.Add([pscustomobject]@{ Severity = $sev; Category = $g[0].Category; Title = "$($g[0].Detail -replace "^.*?Potrivire '([^']+)'.*$", '$1') ($kind): $($g.Count) urme (instalare, rulari, scripturi)"; Detail = "Acelasi program apare in $($g.Count) locuri (executabilele instalarii, rulari, fisiere). De intrebat pentru ce il foloseste si daca are scripturi/macro-uri pentru FiveM."; Evidence = (($ev | Select-Object -First 20) -join ' || ') + $(if ($ev.Count -gt 20) { " || ... (+$($ev.Count - 20))" } else { '' }); When = $lastW })
     }
     # 3d. Same finding title on several rows (same program in several folders): one row
-    foreach ($g in @($Findings | Where-Object { $_.Severity -ne 'INFO' } | Group-Object { "$($_.Severity)|$($_.Category)|$($_.Title)" } | Where-Object Count -gt 1)) {
+    # browser download copies "X (1).exe", "X (2).exe" are the same program
+    foreach ($g in @($Findings | Group-Object { "$($_.Severity)|$($_.Category)|$($_.Title -replace '\s*\(\d+\)(?=\.[A-Za-z0-9]{2,4}$)', '')" } | Where-Object Count -gt 1)) {
         $items = @($g.Group)
         foreach ($x in $items) { [void]$Findings.Remove($x) }
         $evs = @($items | ForEach-Object { $_.Evidence } | Where-Object { $_ } | Sort-Object -Unique)
         $lastS = ($items | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
-        $Findings.Add([pscustomobject]@{ Severity = $items[0].Severity; Category = $items[0].Category; Title = "$($items[0].Title) [$($items.Count) locatii]"; Detail = $items[0].Detail; Evidence = $evs -join ' || '; When = $lastS })
+        # Count what really differs: N distinct paths = "locatii"; the same path seen again = repeats
+        $suffix = if ($evs.Count -gt 1) { "[$($evs.Count) locatii]" } else { "[de $($items.Count) ori]" }
+        $Findings.Add([pscustomobject]@{ Severity = $items[0].Severity; Category = $items[0].Category; Title = "$($items[0].Title -replace '\s*\(\d+\)(?=\.[A-Za-z0-9]{2,4}$)', '') $suffix"; Detail = $items[0].Detail; Evidence = $evs -join ' || '; When = $lastS })
     }
 } catch { $Notes.Add("Post-procesarea constatarilor a esuat: $($_.Exception.Message)") }
 # ============================================================================
