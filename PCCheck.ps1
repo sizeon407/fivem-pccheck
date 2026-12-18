@@ -938,7 +938,8 @@ function New-KeywordRegex([string[]]$Words) {
 }
 $RxCheat = New-KeywordRegex $CheatKeywords
 # "loader.exe" only as a word of its own (BypassX-Loader.exe yes, StoreUploader.exe no)
-$RxTool = (New-KeywordRegex $ToolKeywords).Replace('loader\.exe', '(?<![a-z0-9])loader\.exe')
+$RxTool = (New-KeywordRegex $ToolKeywords).Replace('loader\.exe', '(?<![a-z0-9.])loader\.exe')
+$RxMsOwned = '(?i)\\Program Files\\WindowsApps\\Microsoft\.|\\Microsoft Office\\|\\Program Files( \(x86\))?\\Microsoft[^\\]*\\|^[a-z]:\\Windows\\'
 $RxCleaner = New-KeywordRegex $CleanerKeywords
 $RxMacro = New-KeywordRegex $MacroKeywords
 
@@ -946,7 +947,7 @@ $RxMacro = New-KeywordRegex $MacroKeywords
 function Find-Keyword([string]$Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $null }
     if ($Text -match $RxCheat) { return @{ Severity = 'HIGH'; Kind = 'cheat'; Word = $Matches[1] } }
-    if ($Text -match $RxTool) { return @{ Severity = 'MEDIUM'; Kind = 'tool'; Word = $Matches[1] } }
+    if ($Text -match $RxTool -and $Text -notmatch $RxMsOwned) { return @{ Severity = 'MEDIUM'; Kind = 'tool'; Word = $Matches[1] } }
     if ($Text -match $RxCleaner) { return @{ Severity = 'MEDIUM'; Kind = 'cleaner'; Word = $Matches[1] } }
     if ($Text -match $RxMacro) { return @{ Severity = 'MEDIUM'; Kind = 'macro'; Word = $Matches[1] } }
     $null
@@ -1590,7 +1591,13 @@ Invoke-Section 'Instalare FiveM (plugins, DLL proxy, mods)' {
         $plugins = Join-Path $app 'plugins'
         if (Test-Path -LiteralPath $plugins) {
             Get-ChildItem -LiteralPath $plugins -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(dll|asi|lua)$' } | ForEach-Object {
-                Add-Finding HIGH 'FiveM' "Fisier in FiveM.app\plugins: $($_.Name)" 'Folderul plugins incarca DLL/ASI in joc (ReShade e singurul uz legit frecvent).' $_.FullName $_.LastWriteTime
+                $vi = $_.VersionInfo
+                if ($_.Extension -eq '.dll' -and "$($vi.ProductName) $($vi.FileDescription)" -match '(?i)ReShade') {
+                    $sg = Get-Signer $_.FullName
+                    Add-Finding MEDIUM 'FiveM' "ReShade activ in FiveM: $($_.Name)" ("DLL-ul se prezinta ca ReShade ($($vi.ProductName) $($vi.ProductVersion); semnatura: $($sg.Status) $($sg.Signer)). Se incarca in joc: de verificat daca serverul permite ReShade si ca e ReShade original (un cheat poate copia numele).") $_.FullName $_.LastWriteTime
+                } else {
+                    Add-Finding HIGH 'FiveM' "Fisier in FiveM.app\plugins: $($_.Name)" 'Folderul plugins incarca DLL/ASI in joc (ReShade e singurul uz legit frecvent).' $_.FullName $_.LastWriteTime
+                }
             }
         }
         $mods = Join-Path $app 'mods'
@@ -2442,6 +2449,74 @@ Invoke-Section 'Fisiere cu nume de cheat (doar nume, Downloads/Desktop/Temp)' {
 }
 
 # ============================================================================
+#  POST-PROCESSING - correlate Defender with executions, flag deletions right before
+#  the check, merge repeated rows (one tool = one finding, not twenty)
+# ============================================================================
+try {
+    # 1. A file that Defender flagged as malware AND that left execution traces
+    $defHits = @($Findings | Where-Object { $_.Category -eq 'Defender' -and $_.Title -like 'Detectie Defender:*' })
+    $byName = @{}
+    foreach ($d in $defHits) {
+        $leaf = ($d.Evidence -split '[\\/]')[-1].Trim()
+        if ($leaf -match '(?i)\.(exe|dll|sys|scr|bat|ps1)$') {
+            if (-not $byName.ContainsKey($leaf.ToLowerInvariant())) { $byName[$leaf.ToLowerInvariant()] = New-Object System.Collections.Generic.List[string] }
+            [void]$byName[$leaf.ToLowerInvariant()].Add(($d.Title -replace '^Detectie Defender:\s*', ''))
+        }
+    }
+    foreach ($name in $byName.Keys) {
+        $base = [regex]::Escape(($name -replace '\.[a-z0-9]+$', '')) -replace '\\ ', ' '
+        $runs = @($Findings | Where-Object { $_.Category -eq 'Executie' -and (($_.Evidence -split ' \| ')[0] -split '[\\/]')[-1] -match "(?i)^$base( \(\d+\))?\.[a-z0-9]+$" })
+        if ($runs.Count -eq 0) { continue }
+        $during = @($runs | Where-Object { $_.Title -match 'in timpul FiveM' -or $_.Detail -match 'IN TIMPUL sesiunii' })
+        $threats = ($byName[$name] | Sort-Object -Unique) -join ', '
+        $detail = "Windows Defender a detectat '$name' ca $threats, iar acelasi program are urme de executie ($($runs.Count) locatii)."
+        if ($during.Count -gt 0) { $detail += ' A rulat IN TIMPUL sesiunilor FiveM.' }
+        $detail += ' Un program legitim (de ex. AnyDesk original) nu este detectat ca troian: numele unei aplicatii cunoscute pe un loader este o deghizare frecventa. De cautat hash-ul SHA1 pe VirusTotal.'
+        $ev = (($runs | ForEach-Object { $_.Evidence }) | Sort-Object -Unique) -join ' || '
+        $last = ($runs | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
+        $Findings.Add([pscustomobject]@{ Severity = 'HIGH'; Category = 'Executie'; Title = "Program detectat ca malware si rulat: $name"; Detail = $detail; Evidence = $ev; When = $last })
+    }
+
+    # 2. Deleted shortly before the check (USN time in the detail)
+    foreach ($x in @($Findings | Where-Object { $_.Category -eq 'Executie' })) {
+        if ($x.Detail -notmatch 'STERGERE confirmata in jurnalul NTFS la (\d{4}-\d\d-\d\d \d\d:\d\d)') { continue }
+        $del = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm', $null)
+        $mins = ($CheckStart - $del).TotalMinutes
+        if ($mins -ge -1 -and $mins -le 120) {
+            $x.Severity = 'HIGH'
+            $x.Title = "Sters cu $([Math]::Max(0, [Math]::Round($mins))) min inainte de PC check: " + ($x.Title -replace '^[^:]+:\s*', '')
+            $x.Detail += ' Stergerea a avut loc chiar inainte de verificare: tiparul curatarii pentru PC check.'
+        }
+    }
+
+    # 3a. Defender real-time protection switched off: one row with all moments
+    $rtp = @($Findings | Where-Object { $_.Title -eq 'Protectie Defender oprita (5001)' })
+    if ($rtp.Count -gt 1) {
+        foreach ($r in $rtp) { [void]$Findings.Remove($r) }
+        $times = @($rtp | Where-Object { $_.When } | ForEach-Object { $_.When } | Sort-Object -Descending)
+        $Findings.Add([pscustomobject]@{ Severity = 'MEDIUM'; Category = 'Defender'; Title = "Protectie Defender oprita de $($rtp.Count) ori (5001)"; Detail = 'Real-time protection a fost dezactivata de mai multe ori in perioada verificata (cheat-urile cer asta ca sa nu fie sterse). De corelat cu momentele de joc.'; Evidence = ($times | Select-Object -First 15) -join ' | '; When = $times[0] })
+    }
+
+    # 3b. Same macro / tool keyword on many files (an install = many exes): one row
+    $groups = @{}
+    foreach ($x in @($Findings | Where-Object { $_.Severity -in 'MEDIUM', 'LOW' -and $_.Category -in 'Executie', 'Fisiere' })) {
+        if ($x.Detail -notmatch "Potrivire '([^']+)' \((macro|tool)\)") { continue }
+        $w = $Matches[1].ToLowerInvariant()
+        if (-not $groups.ContainsKey($w)) { $groups[$w] = New-Object System.Collections.Generic.List[object] }
+        $groups[$w].Add($x)
+    }
+    foreach ($w in $groups.Keys) {
+        $g = $groups[$w]
+        if ($g.Count -lt 3) { continue }
+        foreach ($x in $g) { [void]$Findings.Remove($x) }
+        $sev = if (@($g | Where-Object Severity -eq 'MEDIUM').Count -gt 0) { 'MEDIUM' } else { 'LOW' }
+        $kind = if ($g[0].Detail -match '\(macro\)') { 'macro' } else { 'tool' }
+        $ev = @(($g | ForEach-Object { ($_.Evidence -split ' \| ')[0] }) | Sort-Object -Unique)
+        $lastW = ($g | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
+        $Findings.Add([pscustomobject]@{ Severity = $sev; Category = $g[0].Category; Title = "$($g[0].Detail -replace "^.*?Potrivire '([^']+)'.*$", '$1') ($kind): $($g.Count) urme (instalare, rulari, scripturi)"; Detail = "Acelasi program apare in $($g.Count) locuri (executabilele instalarii, rulari, fisiere). De intrebat pentru ce il foloseste si daca are scripturi/macro-uri pentru FiveM."; Evidence = (($ev | Select-Object -First 20) -join ' || ') + $(if ($ev.Count -gt 20) { " || ... (+$($ev.Count - 20))" } else { '' }); When = $lastW })
+    }
+} catch { $Notes.Add("Post-procesarea constatarilor a esuat: $($_.Exception.Message)") }
+# ============================================================================
 #  ASSESSMENT - risk score, validity of the check, staff checklist
 # ============================================================================
 $order = @{ HIGH = 0; MEDIUM = 1; LOW = 2; INFO = 3 }
@@ -2517,7 +2592,7 @@ if ($FiveMPids.Count -eq 0) { Add-Check 'Cere jucatorului sa porneasca FiveM, sa
 if ($upMin -ge 0 -and $upMin -lt 30) { Add-Check "Intreaba de ce a fost repornit PC-ul acum $upMin minute, chiar inainte de verificare." }
 foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' })) {
     $subj = Get-Subject $f.Title
-    $path = ($f.Evidence -split ' \| ')[0]
+    $path = ($f.Evidence -split '\s\|+\s')[0]
     $isPath = $path -match '^[A-Za-z]:\\'
     switch ($f.Category) {
         'Extern' { Add-Check "Task Manager > Details > $subj > click dreapta > Open file location. Cere explicatie: programul are acces la memoria FiveM." $f.Id }
