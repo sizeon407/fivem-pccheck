@@ -111,11 +111,38 @@ $DriverMedium = @('gdrv.sys', 'rtcore64.sys', 'mhyprot2.sys', 'mhyprot.sys', 'as
     'asrdrv101.sys', 'winring0x64.sys', 'eneio64.sys', 'ntiolib_x64.sys', 'atillk64.sys',
     'physmem.sys', 'amifldrv64.sys', 'bs_def64.sys', 'winio64.sys', 'kprocesshacker.sys',
     'systeminformer.sys', 'procexp152.sys')
+# PE section names of commercial packers/protectors (VMProtect, Themida, Enigma, UPX...)
+$PackerSections = '(?i)^(\.vmp\d|\.themida|\.winlice|\.enigma\d|UPX\d|\.MPRESS\d|\.aspack|\.adata|\.nsp\d|\.petite|\.boom|\.obsidium|\.sforce|\.taz|\.arch|\.packed)$'
 # Signers of hardware / monitoring software that ship (sometimes vulnerable) kernel drivers
 $HwVendorRx = '(?i)CPUID|Corsair|NZXT|ASUSTeK|Micro-Star|GIGA-BYTE|Gigabyte|ASRock|Razer|Logitech|SteelSeries|NVIDIA|Advanced Micro Devices|Intel Corporation|Noctua|Lian Li|Thermaltake|EVGA'
-# Drivers that legit games / tools install and remove by themselves (anti-cheats, GPU installers,
-# hardware info tools): installed-then-gone is their normal behaviour, not a cleanup
-$LegitTempDriverRx = '(?i)^(BEDaisy|BEService|BattlEye.*|EasyAntiCheat.*|EAAntiCheat.*|vgk|vgc|FACEIT.*|ESEADriver\d*|xhunter1|PnkBstr[ABK]|npptNT\d*|GameGuard.*|AmdTools64|AMD Special Tools Driver|cpuz\d+|cpuz\d+_x64|HWiNFO.*|GPU-?Z.*|ALSysIO.*|AsIO\d*|NVIDIA .*|nvlddmkm|amdkmdag|igfx.*)$'
+# Drivers that legit games / tools install and remove by themselves (anti-cheats, GPU installers):
+# installed-then-gone is their normal behaviour. A name alone proves nothing (a mapper can call its
+# service "BEDaisy"), so each one is accepted ONLY with the vendor's own file name in the vendor's
+# own install folder. Anything else keeps its normal severity.
+$LegitTempDrivers = @(
+    @{ Svc = '^BEDaisy$'; Img = '\\(Common Files\\BattlEye|[^\\]+\\BattlEye)\\BEDaisy\.sys$' }
+    @{ Svc = '^EasyAntiCheat(_EOSSys|_EOS|_Sys)?$'; Img = '\\(Program Files( \(x86\))?\\EasyAntiCheat(_EOS)?|[^\\]+\\EasyAntiCheat)\\EasyAntiCheat(_EOS)?(Sys)?\.sys$' }
+    @{ Svc = '^vgk$'; Img = '\\Program Files\\Riot Vanguard\\vgk\.sys$' }
+    @{ Svc = '^FACEIT$'; Img = '\\FACEIT AC\\FACEIT\.sys$' }
+    @{ Svc = '^(AmdTools64|AMD Special Tools Driver)$'; Img = '^(\\SystemRoot|[a-z]:\\Windows)\\System32\\drivers\\AmdTools64\.sys$' }
+    @{ Svc = '^cpuz\d+$'; Img = '\\cpuz\d+_x64\.sys$' }
+)
+function Test-LegitTempDriver([string]$Svc, [string]$Img) {
+    foreach ($ld in $LegitTempDrivers) { if ($Svc -match "(?i)$($ld.Svc)" -and $Img -match "(?i)$($ld.Img)") { return $true } }
+    $false
+}
+# Installed programs (Uninstall keys + Store apps): who really owns a folder in Program Files
+$InstalledCache = $null
+function Get-InstalledPrograms {
+    if ($null -ne $script:InstalledCache) { return $script:InstalledCache }
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | ForEach-Object { $list.Add([pscustomobject]@{ Name = [string]$_.DisplayName; Publisher = [string]$_.Publisher; Location = ([string]$_.InstallLocation).Trim('"').TrimEnd('\') }) }
+    }
+    try { Get-AppxPackage -ErrorAction Stop | ForEach-Object { $list.Add([pscustomobject]@{ Name = [string]$_.Name; Publisher = [string]$_.Publisher; Location = '' }) } } catch { }
+    $script:InstalledCache = $list
+    $list
+}
 
 # Signers treated as trusted overlay / recording vendors
 $TrustedSigners = @('Microsoft', 'NVIDIA', 'Advanced Micro Devices', 'AMD ', 'Intel',
@@ -1049,7 +1076,15 @@ function Test-Impersonation([string]$Path, [string]$FilePath = '') {
         # loader does not come with chrome.dll + chrome_elf.dll + resources.pak)
         if ($metaOk -and "$($vi.ProductName)" -match '(?i)^(Google Chrome for Testing|Chromium)$') {
             $d = Split-Path $FilePath -Parent
-            if ((Test-Path -LiteralPath (Join-Path $d 'chrome.dll')) -and (Test-Path -LiteralPath (Join-Path $d 'chrome_elf.dll')) -and (Test-Path -LiteralPath (Join-Path $d 'resources.pak'))) { return $null }
+            $dll = Join-Path $d 'chrome.dll'
+            if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath (Join-Path $d 'chrome_elf.dll')) -and (Test-Path -LiteralPath (Join-Path $d 'resources.pak'))) {
+                # and chrome.exe itself must be that build: same version as chrome.dll, real
+                # OriginalFilename, not packed (a loader dropped into a genuine folder fails here)
+                $dv = $null; try { $dv = (Get-Item -LiteralPath $dll).VersionInfo } catch { }
+                $secs = [ReignPcCheck.Native]::PeSections($FilePath)
+                $packed = $secs -and @($secs.Split(',') | Where-Object { $_ -match $PackerSections }).Count -gt 0
+                if ($dv -and $vi.FileVersion -and $vi.FileVersion -eq $dv.FileVersion -and $vi.OriginalFilename -ieq 'chrome.exe' -and -not $packed) { return $null }
+            }
         }
         return @{ App = $app.App; Basis = 'semnatura'; MetaOk = $metaOk; Got = "semnatura: $($sig.Status) $($sig.Signer); metadate: $($vi.CompanyName) / $($vi.ProductName) / $($vi.OriginalFilename)".Trim() }
     }
@@ -1101,10 +1136,29 @@ function Get-VulnDriverVerdict([string]$Path) {
     $r.Signer = $sg.Signer
     $inProgram = $p -match '(?i)^[a-z]:\\Program Files( \(x86\))?\\([^\\]+)'
     if ($inProgram) { $r.Folder = $Matches[2] }
-    if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx -and $inProgram) { $r.Legit = $true }
+    # The signature only proves the FILE is MSI's/CPUID's; a cheat can bring the same signed file
+    # (BYOVD). So it also has to belong to a program of that vendor that is really installed:
+    # an Uninstall entry whose InstallLocation contains the driver, or (Store apps such as MSI
+    # Center, no InstallLocation) an installed program of that vendor whose name matches the folder.
+    $owner = $null
+    if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx -and $inProgram) {
+        $vend = ([regex]::Match($sg.Signer, $HwVendorRx)).Value
+        $vendRx = '(?i)' + [regex]::Escape($vend) + $(if ($vend -match '(?i)Micro-Star') { '|\bMSI\b' } elseif ($vend -match '(?i)ASUSTeK') { '|\bASUS\b' } elseif ($vend -match '(?i)GIGA-BYTE') { '|Gigabyte' } else { '' })
+        foreach ($ip in (Get-InstalledPrograms)) {
+            if (-not ("$($ip.Publisher) $($ip.Name)" -match $vendRx)) { continue }
+            if ($ip.Location -and $p.StartsWith($ip.Location + '\', [StringComparison]::OrdinalIgnoreCase)) { $owner = $ip.Name; break }
+            if (-not $ip.Location) {
+                # Store app: its short name ("MSICenter") must appear in the driver path ("MSI\MSI Center\Lib")
+                $short = (($ip.Name -split '\.')[-1]) -replace '[^A-Za-z0-9]', ''
+                if ($short.Length -ge 4 -and ($p -replace '[^A-Za-z0-9\\]', '') -match ('(?i)\\' + [regex]::Escape($short) + '\\')) { $owner = $ip.Name; break }
+            }
+        }
+    }
+    if ($owner) { $r.Legit = $true; $r.Folder = "$($r.Folder), program instalat: $owner" }
     elseif ($sg.Status -ne 'Valid') { $r.Why = "Semnatura: $($sg.Status)." }
     elseif (-not $inProgram) { $r.Why = "Semnat de $($sg.Signer), dar NU e in folderul unui program instalat." }
-    else { $r.Why = "Semnat de $($sg.Signer) (nu e producator de hardware)." }
+    elseif ($sg.Signer -notmatch $HwVendorRx) { $r.Why = "Semnat de $($sg.Signer) (nu e producator de hardware)." }
+    else { $r.Why = "Semnat de $($sg.Signer), dar niciun program $($sg.Signer) instalat nu detine folderul $($r.Folder): driver adus separat (metoda BYOVD a cheat-urilor kernel)." }
     $r
 }
 
@@ -1622,7 +1676,7 @@ Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
             $isDriver = $lowImg -match '\.sys'
             $cleanImg = $img -replace '^\\\?\?\\', ''
             if (-not $hit -and $isDriver -and (Test-UserWritablePath $cleanImg)) { $hit = 'HIGH' }
-            $legitTemp = $svc -match $LegitTempDriverRx -or ((Split-Path $cleanImg -Leaf) -replace '\.sys$', '') -match $LegitTempDriverRx
+            $legitTemp = Test-LegitTempDriver $svc $cleanImg
             if ($hit -eq 'MEDIUM' -and -not $kw) {
                 $vs = Get-VulnDriverVerdict $cleanImg
                 if ($vs.Legit) {
@@ -2569,7 +2623,6 @@ if ($HashList) {
         Add-Finding INFO 'Sistem' 'Lista de hash-uri incarcata' "$($KnownHashes.Count) hash-uri de cheat-uri cunoscute."
     } catch { $Notes.Add("Lista de hash-uri nu a putut fi incarcata: $($_.Exception.Message)") }
 }
-$PackerSections = '(?i)^(\.vmp\d|\.themida|\.winlice|\.enigma\d|UPX\d|\.MPRESS\d|\.aspack|\.adata|\.nsp\d|\.petite|\.boom|\.obsidium|\.sforce|\.taz|\.arch|\.packed)$'
 $HashCache = @{}
 function Get-FileHashes([string]$Path) {
     $k = $Path.ToLowerInvariant()
@@ -2751,7 +2804,14 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
             if ($exists -eq $false -and (Test-UserWritablePath $t.Path) -and -not (Test-AppUpdated $t.Path)) {
                 $sev = Get-DeletedSeverity $t.Path
                 # An installer / updater deleted after use, not run around a FiveM session: everyday behaviour
-                if (-not $rel -and $t.Name -match $InstallerNames) { $sev = 'LOW'; $state += '; nume de installer (de obicei sters dupa instalare)' }
+                # The NAME is not enough (a loader can be called setup.exe): Windows must also have recorded
+                # a publisher/product for that file in Amcache, as real installers carry one.
+                if (-not $rel -and $t.Name -match $InstallerNames) {
+                    $am = $AmcacheMeta[$t.Path.ToLowerInvariant()]
+                    $amPub = if ($am) { ($am -replace '(?i)\S+\.(exe|dll)', '').Trim() } else { '' }
+                    if ($amPub) { $sev = 'LOW'; $state += "; installer cu editor inregistrat de Windows ($amPub)" }
+                    else { $state += '; nume de installer, dar fara editor/producator inregistrat: nu se poate confirma ca era un installer real' }
+                }
                 $title = "Rulat apoi sters: $($t.Name)"
                 if ($rel) {
                     $title = if ($rel.Kind -eq 'during') { "Rulat in timpul FiveM, apoi sters: $($t.Name)" } else { "Rulat inainte de FiveM, apoi sters: $($t.Name)" }
