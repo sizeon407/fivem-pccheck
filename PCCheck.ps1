@@ -591,6 +591,52 @@ namespace ReignPcCheck {
       return ft;
     }
 
+    // ---------------- Fast Authenticode check (no network) ----------------
+    // Get-AuthenticodeSignature checks revocation online; on a PC with slow / blocked internet
+    // every signed DLL can wait ~15 s. This verifies the embedded signature locally only.
+    [StructLayout(LayoutKind.Sequential)]
+    struct WtFileInfo { public uint cbStruct; public IntPtr pcwszFilePath; public IntPtr hFile; public IntPtr pgKnownSubject; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct WtData {
+      public uint cbStruct; public IntPtr pPolicyCallbackData; public IntPtr pSIPClientData; public uint dwUIChoice;
+      public uint fdwRevocationChecks; public uint dwUnionChoice; public IntPtr pFile; public uint dwStateAction;
+      public IntPtr hWVTStateData; public IntPtr pwszURLReference; public uint dwProvFlags; public uint dwUIContext; public IntPtr pSignatureSettings;
+    }
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode)]
+    static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid action, IntPtr data);
+
+    // Returns "<hresult>|<signer subject>"; 0 = valid embedded signature
+    public static string FastSig(string path) {
+      IntPtr pPath = Marshal.StringToHGlobalUni(path);
+      IntPtr pFile = IntPtr.Zero, pData = IntPtr.Zero;
+      try {
+        WtFileInfo fi = new WtFileInfo();
+        fi.cbStruct = (uint)Marshal.SizeOf(typeof(WtFileInfo)); fi.pcwszFilePath = pPath;
+        pFile = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WtFileInfo)));
+        Marshal.StructureToPtr(fi, pFile, false);
+        WtData d = new WtData();
+        d.cbStruct = (uint)Marshal.SizeOf(typeof(WtData));
+        d.dwUIChoice = 2;          // WTD_UI_NONE
+        d.fdwRevocationChecks = 0; // WTD_REVOKE_NONE
+        d.dwUnionChoice = 1;       // WTD_CHOICE_FILE
+        d.pFile = pFile;
+        d.dwProvFlags = 0x10 | 0x1000; // WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL
+        pData = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WtData)));
+        Marshal.StructureToPtr(d, pData, false);
+        int hr = WinVerifyTrust(new IntPtr(-1), new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"), pData);
+        string subj = "";
+        if (hr == 0) {
+          try { subj = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path).Subject; } catch { }
+        }
+        return hr.ToString() + "|" + subj;
+      } catch { return "-1|"; }
+      finally {
+        Marshal.FreeHGlobal(pPath);
+        if (pFile != IntPtr.Zero) Marshal.FreeHGlobal(pFile);
+        if (pData != IntPtr.Zero) Marshal.FreeHGlobal(pData);
+      }
+    }
+
     // ---------------- PE section names (packer / protector detection) ----------------
     public static string PeSections(string path) {
       try {
@@ -840,6 +886,19 @@ function Get-Signer([string]$Path) {
     if ($SigCache.ContainsKey($key)) { return $SigCache[$key] }
     $res = [pscustomobject]@{ Status = 'Missing'; Signer = '' }
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        # Local check first (no revocation / network). 0 = valid, 0x80096010 = file modified after signing.
+        $fs = [ReignPcCheck.Native]::FastSig($Path).Split([char]'|', 2)
+        $hr = [int]$fs[0]
+        if ($hr -eq 0) {
+            $res = [pscustomobject]@{ Status = 'Valid'; Signer = ($fs[1] -replace '^CN="?([^",]+)"?.*$', '$1') }
+            $SigCache[$key] = $res; return $res
+        }
+        if ($hr -eq -2146869232) {
+            $res = [pscustomobject]@{ Status = 'HashMismatch'; Signer = '' }
+            $SigCache[$key] = $res; return $res
+        }
+        # No embedded signature (catalog-signed or unsigned) or a chain the local check could not
+        # build: the full check, which is fast for unsigned / catalog files.
         try {
             $s = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
             $signer = ''
@@ -1464,6 +1523,7 @@ Invoke-Section 'DLL-uri injectate (FiveM, NVIDIA, Medal, OBS, Discord, Steam)' {
             $Notes.Add("Nu s-au putut citi modulele pentru $($p.Name) (proces protejat).")
             continue
         }
+        Write-Host ("      {0} ({1} module)" -f $p.Name, @($mods).Count) -ForegroundColor DarkGray
         foreach ($m in $mods) {
             $f = $m.FileName
             if (-not $f) { continue }
@@ -1471,7 +1531,8 @@ Invoke-Section 'DLL-uri injectate (FiveM, NVIDIA, Medal, OBS, Discord, Steam)' {
             $inRoot = $false
             foreach ($r in $roots) { if ($f.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)) { $inRoot = $true } }
             $kw = Find-Keyword $f
-            $sig = Get-Signer $f
+            # signature only where it changes the verdict (outside the app's own folder)
+            $sig = if ($kw -or $inRoot) { $null } else { Get-Signer $f }
             if ($kw) {
                 Add-Finding HIGH 'Injectie' "DLL suspect in $($p.Name): $($m.ModuleName)" "Potrivire '$($kw.Word)'." $f
             } elseif (-not $inRoot -and $sig.Status -ne 'Valid') {
