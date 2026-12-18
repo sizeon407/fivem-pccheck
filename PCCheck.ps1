@@ -1484,7 +1484,7 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
             } catch { }
         }
         $kw = Find-Keyword "$name $path"
-        $kwMeta = $null; if (-not $kw) { $kwMeta = Find-Keyword $meta }
+        $kwMeta = $null; if (-not $kw -and "$path" -notmatch $RxMsOwned) { $kwMeta = Find-Keyword $meta }
         if ($kw) {
             Add-Finding $kw.Severity 'Proces' "Proces activ: $name" "Potrivire '$($kw.Word)' ($($kw.Kind))." $path
         } elseif ($kwMeta) {
@@ -2430,7 +2430,7 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
 
         $kw = Find-Keyword $label
         $kwMeta = $null
-        if (-not $kw -and $exists -and $t.Path -match '(?i)\.exe$') {
+        if (-not $kw -and $exists -and $t.Path -match '(?i)\.exe$' -and $t.Path -notmatch $RxMsOwned) {
             try { $vi = (Get-Item -LiteralPath $t.Path).VersionInfo; $kwMeta = Find-Keyword "$($vi.OriginalFilename) $($vi.ProductName) $($vi.FileDescription) $($vi.InternalName)" } catch { }
         }
         if ($kw) {
@@ -2616,6 +2616,14 @@ try {
         $Findings.Add([pscustomobject]@{ Severity = 'MEDIUM'; Category = 'Defender'; Title = "Protectie Defender oprita de $($rtp.Count) ori (5001)"; Detail = 'Real-time protection a fost dezactivata de mai multe ori in perioada verificata (cheat-urile cer asta ca sa nu fie sterse). De corelat cu momentele de joc.'; Evidence = ($times | Select-Object -First 15) -join ' | '; When = $times[0] })
     }
 
+    # 3c. Same Defender threat detected several times: one row with every file
+    foreach ($g in @($Findings | Where-Object { $_.Category -eq 'Defender' -and $_.Title -like 'Detectie Defender:*' } | Group-Object Title | Where-Object Count -gt 1)) {
+        $items = @($g.Group)
+        foreach ($x in $items) { [void]$Findings.Remove($x) }
+        $evs = @($items | ForEach-Object { $_.Evidence } | Sort-Object -Unique)
+        $lastD = ($items | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
+        $Findings.Add([pscustomobject]@{ Severity = $items[0].Severity; Category = 'Defender'; Title = "$($g.Name) ($($items.Count) detectii)"; Detail = "Defender a detectat aceeasi amenintare de $($items.Count) ori in perioada verificata (fisiere: $($evs.Count))."; Evidence = $evs -join ' || '; When = $lastD })
+    }
     # 3b. Same macro / tool keyword on many files (an install = many exes): one row
     $groups = @{}
     foreach ($x in @($Findings | Where-Object { $_.Severity -in 'MEDIUM', 'LOW' -and $_.Category -in 'Executie', 'Fisiere' })) {
