@@ -591,6 +591,23 @@ namespace ReignPcCheck {
       return ft;
     }
 
+    // ---------------- Console QuickEdit ----------------
+    // A click in the console window starts a QuickEdit selection, which FREEZES the script until a
+    // key is pressed. Switched off while the check runs, restored at the end.
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint mode);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint mode);
+    public static long DisableQuickEdit() {
+      IntPtr h = GetStdHandle(-10); uint m;
+      if (!GetConsoleMode(h, out m)) return -1;
+      SetConsoleMode(h, (m & ~0x40u) | 0x80u);   // clear ENABLE_QUICK_EDIT_MODE, set ENABLE_EXTENDED_FLAGS
+      return m;
+    }
+    public static void RestoreConsoleMode(long mode) {
+      if (mode < 0) return;
+      SetConsoleMode(GetStdHandle(-10), (uint)mode);
+    }
+
     // ---------------- Fast Authenticode check (no network) ----------------
     // Get-AuthenticodeSignature checks revocation online; on a PC with slow / blocked internet
     // every signed DLL can wait ~15 s. This verifies the embedded signature locally only.
@@ -1145,6 +1162,7 @@ if (-not (Test-IsAdmin) -and -not $DevNoAdmin) {
     return
 }
 
+$ConsoleMode = [ReignPcCheck.Native]::DisableQuickEdit()
 Clear-Host
 Write-Host ''
 Write-Host '  =====================================================' -ForegroundColor DarkCyan
@@ -3011,4 +3029,5 @@ if (-not $NoSelfDelete) {
     }
 }
 Write-Host ''
+[ReignPcCheck.Native]::RestoreConsoleMode($ConsoleMode)
 if (-not $AcceptConsent) { Read-Host '  Apasa Enter pentru a inchide' | Out-Null }
