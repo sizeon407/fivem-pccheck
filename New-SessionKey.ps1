@@ -61,4 +61,9 @@ Write-Host ''
 Write-Output $cmd
 Write-Host ''
 Write-Host "  In raport, ID-ul verificarii trebuie sa fie $keyId." -ForegroundColor Gray
+Write-Host ''
+Write-Host '  Daca Win+R da "Windows cannot access the specified device, path, or file", Defender a blocat comanda' -ForegroundColor Yellow
+Write-Host '  (fals pozitiv). Atunci: Start > PowerShell > Run as administrator, si lipeste in fereastra:' -ForegroundColor Yellow
+Write-Host ''
+Write-Host "& ([scriptblock]::Create((irm $ScriptUrl))) -Key $token"
 if ($cmd.Length -gt 259) { Write-Host "  ATENTIE: comanda are $($cmd.Length) caractere; Win+R accepta maxim 259. Foloseste un terminal PowerShell." -ForegroundColor Yellow }
