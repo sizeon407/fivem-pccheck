@@ -976,8 +976,9 @@ $KnownApps = @(
     @{ Rx = '^winrar$'; App = 'WinRAR'; Vendor = 'win\.rar|RARLAB' }
     @{ Rx = '^(svchost|csrss|lsass|explorer|dwm|conhost|smss|wininit|winlogon|services|rundll32|taskhostw|runtimebroker|spoolsv|notepad|cmd)$'; App = 'Windows'; Vendor = 'Microsoft' }
 )
-function Test-Impersonation([string]$Path) {
+function Test-Impersonation([string]$Path, [string]$FilePath = '') {
     if ([string]::IsNullOrEmpty($Path) -or $Path -notmatch '(?i)\.exe$') { return $null }
+    if (-not $FilePath) { $FilePath = $Path }
     $leaf = Split-Path $Path -Leaf
     # "AnyDesk (1).exe", "AnyDesk_v8.0.exe", "anydesk-setup.exe" -> "anydesk"
     $norm = ($leaf.ToLowerInvariant() -replace '\.exe$', '' -replace '\s*\(\d+\)$', '' -replace '[ _-]*v?\d[\d.]*$', '').Trim()
@@ -985,10 +986,10 @@ function Test-Impersonation([string]$Path) {
     foreach ($a in $KnownApps) { if ($norm -match $a.Rx) { $app = $a; break } }
     if (-not $app) { return $null }
     if ($app.App -eq 'Windows' -and $Path -match '(?i)^[a-z]:\\windows\\') { return $null }
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        $sig = Get-Signer $Path
+    if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
+        $sig = Get-Signer $FilePath
         if ($sig.Status -eq 'Valid' -and $sig.Signer -match "(?i)$($app.Vendor)") { return $null }
-        $vi = $null; try { $vi = (Get-Item -LiteralPath $Path).VersionInfo } catch { }
+        $vi = $null; try { $vi = (Get-Item -LiteralPath $FilePath).VersionInfo } catch { }
         # unsigned but the version info names the vendor (portable / test builds, e.g. Chrome for Testing): weaker
         $metaOk = $sig.Status -ne 'HashMismatch' -and "$($vi.CompanyName) $($vi.ProductName)" -match "(?i)$($app.Vendor)"
         return @{ App = $app.App; Basis = 'semnatura'; MetaOk = $metaOk; Got = "semnatura: $($sig.Status) $($sig.Signer); metadate: $($vi.CompanyName) / $($vi.ProductName) / $($vi.OriginalFilename)".Trim() }
@@ -1164,6 +1165,7 @@ function Invoke-Section([string]$Name, [scriptblock]$Body) {
 
 # Drive-letter maps for converting \Device\HarddiskVolumeN and \VOLUME{..-serial} paths
 $FixedDrives = @()
+$RecycleItems = New-Object System.Collections.Generic.List[object]
 $DeviceMap = @{}
 $SerialMap = @{}
 try {
@@ -1343,6 +1345,24 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
     # mapping a kernel cheat with a signed-but-vulnerable driver (kdmapper + iqvw64e etc.)
     $vdb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -Name VulnerableDriverBlocklistEnable -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
     if ($null -ne $vdb -and $vdb -eq 0) { Add-Finding LOW 'Kernel' 'Blocklist-ul de drivere vulnerabile este dezactivat' 'VulnerableDriverBlocklistEnable=0: Windows permite drivere semnate dar vulnerabile, folosite pentru incarcarea cheat-urilor kernel. Il opresc si unii utilizatori legitimi (drivere vechi RGB / fan control): context, nu dovada. Devine relevant impreuna cu un driver vulnerabil incarcat (sectiunea Kernel).' 'HKLM\SYSTEM\CurrentControlSet\Control\CI\Config' }
+
+    # Hooks that Windows applies at every start of the game: IFEO Debugger / VerifierDlls on the
+    # FiveM/GTA executables, AppInit_DLLs (a DLL loaded into every GUI program)
+    $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options'
+    Get-ChildItem $ifeo -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '(?i)^(fivem|gta5|gtavlauncher|playgtav|citizen)' } | ForEach-Object {
+        $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue
+        foreach ($n in 'Debugger', 'VerifierDlls') {
+            if ($p -and "$($p.$n)".Trim()) { Add-Finding HIGH 'FiveM' "Hook IFEO pe $($_.PSChildName) ($n)" "Windows ruleaza/incarca '$($p.$n)' la fiecare pornire a jocului: metoda de injectare fara proces vizibil." "$ifeo\$($_.PSChildName) $n=$($p.$n)" }
+        }
+    }
+    foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows') {
+        $p = Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue
+        $dlls = "$($p.AppInit_DLLs)".Trim()
+        if ($p -and $p.LoadAppInit_DLLs -eq 1 -and $dlls) {
+            $sev = if ((Find-Keyword $dlls) -or (Test-UserWritablePath $dlls)) { 'HIGH' } else { 'MEDIUM' }
+            Add-Finding $sev 'Kernel' 'AppInit_DLLs activ' 'Un DLL se incarca automat in fiecare program cu fereastra, inclusiv FiveM (metoda veche de injectare; rar si la programe legitime vechi).' "$k AppInit_DLLs=$dlls"
+        }
+    }
 
     # Trace-keeping services restarted after boot: restarting PcaSvc / DPS / Dnscache / SysMain
     # empties exactly the memory this check reads (a known "clean before screenshare" trick).
@@ -2183,9 +2203,14 @@ Invoke-Section 'Recycle Bin (executabile/cheat-uri sterse)' {
                 if ($ver -eq 2) { $len = [BitConverter]::ToInt32($b, 24); $name = [Text.Encoding]::Unicode.GetString($b, 28, [Math]::Min($len * 2, $b.Length - 28)).TrimEnd([char]0) }
                 else { $name = [Text.Encoding]::Unicode.GetString($b, 24, [Math]::Min(520, $b.Length - 24)).Split([char]0)[0] }
                 if ($delTime -lt $Since) { continue }
+                $rFile = Join-Path $i.DirectoryName ('$R' + $i.Name.Substring(2))
+                $RecycleItems.Add([pscustomobject]@{ Name = $name; RFile = $rFile; Deleted = $delTime })
+                $mins = ($CheckStart - $delTime).TotalMinutes
+                $recent = $mins -ge -1 -and $mins -le 120
+                $when = if ($recent) { " (sters cu $([Math]::Max(0, [Math]::Round($mins))) min inainte de PC check)" } else { '' }
                 $kw = Find-Keyword $name
-                if ($kw) { Add-Finding $kw.Severity 'Stergere' "In Recycle Bin: $(Split-Path $name -Leaf)" "Potrivire '$($kw.Word)'." $name $delTime }
-                elseif ($name -match '(?i)\.(exe|dll|sys|asi|ahk|lua)$') { Add-Finding LOW 'Stergere' "Executabil sters in Recycle Bin: $(Split-Path $name -Leaf)" '' $name $delTime }
+                if ($kw) { Add-Finding $(if ($recent -and $kw.Severity -ne 'HIGH') { 'HIGH' } else { $kw.Severity }) 'Stergere' "In Recycle Bin: $(Split-Path $name -Leaf)$when" "Potrivire '$($kw.Word)'." $name $delTime }
+                elseif ($name -match '(?i)\.(exe|dll|sys|asi|ahk|lua)$') { Add-Finding $(if ($recent) { 'MEDIUM' } else { 'LOW' }) 'Stergere' "Executabil sters in Recycle Bin: $(Split-Path $name -Leaf)$when" '' $name $delTime }
             } catch { }
         }
     }
@@ -2361,6 +2386,78 @@ function Get-FileHashes([string]$Path) {
 # Amcache hashes that match the list: file may be long gone, the hash stays
 foreach ($h in $AmcacheSha1.Keys) {
     if ($KnownHashes.ContainsKey($h)) { Add-Finding HIGH 'Executie' "Hash de cheat cunoscut: $(Split-Path $AmcacheSha1[$h] -Leaf)" "SHA1 din Amcache corespunde cu '$($KnownHashes[$h])' din lista de hash-uri. Detectia nu depinde de numele fisierului." "$($AmcacheSha1[$h]) | sha1=$h" }
+}
+
+# Recycle Bin copies: hash list + origin (a loader named like AnyDesk, still in the bin)
+foreach ($r in $RecycleItems) {
+    if (-not (Test-Path -LiteralPath $r.RFile -PathType Leaf)) { continue }
+    $leaf = Split-Path $r.Name -Leaf
+    $hs = Get-FileHashes $r.RFile
+    $known = $null; if ($hs) { foreach ($h in $hs.sha1, $hs.sha256) { if ($KnownHashes.ContainsKey($h)) { $known = $KnownHashes[$h] } } }
+    if ($known) { Add-Finding HIGH 'Stergere' "Hash de cheat cunoscut in Recycle Bin: $leaf" "Fisierul din Recycle Bin corespunde cu '$known' din lista de hash-uri." "$($r.Name) | sha1=$($hs.sha1)" $r.Deleted; continue }
+    $imp = Test-Impersonation $r.Name $r.RFile
+    if ($imp) { Add-Finding $(if ($imp.MetaOk) { 'MEDIUM' } else { 'HIGH' }) 'Stergere' "Program deghizat in Recycle Bin: $leaf nu este $($imp.App)" "Copia din Recycle Bin nu este semnata de producatorul lui $($imp.App) ($($imp.Got))." "$($r.Name) | sha1=$(if ($hs) { $hs.sha1 })" $r.Deleted }
+}
+
+# ============================================================================
+#  10a2. CODE INTEGRITY / SMART APP CONTROL - Windows keeps the path, the file
+#        metadata and the SHA1/SHA256 of every image it refused to load, even
+#        after the file is deleted. A DLL refused inside FiveM = blocked injection.
+# ============================================================================
+Invoke-Section 'Code Integrity / Smart App Control (programe si injectari blocate de Windows)' {
+    $ev = @()
+    try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3023, 3033, 3034, 3063, 3064, 3076, 3077; StartTime = $Since } -ErrorAction Stop) }
+    catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $Notes.Add("Jurnalul Code Integrity nu a putut fi citit: $($_.Exception.Message)") } else { Add-Finding INFO 'Sistem' 'Code Integrity / Smart App Control analizat' 'Niciun program sau DLL blocat de Windows in perioada verificata.' }; return }
+    $seen = @{}
+    foreach ($e in $ev) {
+        $d = @{}
+        try { foreach ($n in ([xml]$e.ToXml()).Event.EventData.Data) { $d[[string]$n.Name] = [string]$n.'#text' } } catch { continue }
+        $file = Convert-DevicePath $d['File Name']
+        if (-not $file) { continue }
+        $proc = Convert-DevicePath $d['Process Name']
+        $k = $file.ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = @{ File = $file; Proc = @{}; Last = $e.TimeCreated; Audit = $true; Sha1 = ''; Sha256 = ''; Meta = '' } }
+        $s = $seen[$k]
+        if ($proc) { $s.Proc[$proc] = 1 }
+        if ($e.TimeCreated -gt $s.Last) { $s.Last = $e.TimeCreated }
+        if ($e.Id -notin 3034, 3064, 3076) { $s.Audit = $false }
+        if (-not $s.Sha1 -and $d['SHA1 Flat Hash'] -match '^[0-9a-fA-F]{40}$') { $s.Sha1 = $d['SHA1 Flat Hash'].ToLowerInvariant() }
+        if (-not $s.Sha256 -and $d['SHA256 Flat Hash'] -match '^[0-9a-fA-F]{64}$') { $s.Sha256 = $d['SHA256 Flat Hash'].ToLowerInvariant() }
+        if (-not $s.Meta) { $s.Meta = (@($d['OriginalFileName'], $d['FileDescription'], $d['ProductName']) | Where-Object { $_ } | Select-Object -Unique) -join ' / ' }
+    }
+    $gameRx = '(?i)\\(fivem|gta5|gtavlauncher|playgtav)[^\\]*\.exe$'
+    foreach ($s in $seen.Values) {
+        $leaf = Split-Path $s.File -Leaf
+        $procs = @($s.Proc.Keys)
+        $exists = Test-Path -LiteralPath $s.File -PathType Leaf
+        $state = if ($exists) { 'fisierul exista' } else { 'fisierul NU mai exista' }
+        $verb = if ($s.Audit) { 'ar fi blocat (mod audit)' } else { 'a blocat' }
+        $evid = $s.File + $(if ($s.Sha1) { " | sha1=$($s.Sha1)" } else { '' }) + $(if ($procs.Count) { ' | incarcat de: ' + (($procs | ForEach-Object { Split-Path $_ -Leaf } | Select-Object -Unique) -join ', ') } else { '' })
+        $metaTxt = if ($s.Meta) { " Metadatele fisierului: $($s.Meta)." } else { '' }
+        $known = $null; foreach ($h in $s.Sha1, $s.Sha256) { if ($h -and $KnownHashes.ContainsKey($h)) { $known = $KnownHashes[$h] } }
+        $inGame = @($procs | Where-Object { $_ -match $gameRx }).Count -gt 0
+        $kw = Find-Keyword "$leaf $($s.Meta)"
+        $imp = Test-Impersonation $s.File
+        if ($known) {
+            Add-Finding HIGH 'Executie' "Hash de cheat cunoscut, blocat de Windows: $leaf" "Hash-ul pastrat de Windows corespunde cu '$known' din lista; $state." $evid $s.Last
+        } elseif ($inGame -and $s.File -notmatch '(?i)^[a-z]:\\windows\\') {
+            $sig = if ($exists) { Get-Signer $s.File } else { $null }
+            if ($sig -and $sig.Status -eq 'Valid') {
+                Add-Finding MEDIUM 'FiveM' "DLL semnat refuzat in FiveM: $leaf" "Jocul a incercat sa incarce '$leaf' (semnat de $($sig.Signer)), iar Windows $verb incarcarea. De obicei un overlay legitim; de verificat producatorul.$metaTxt" $evid $s.Last
+            } else {
+                Add-Finding HIGH 'FiveM' "Injectare in FiveM blocata de Windows: $leaf" "Un proces FiveM/GTA a incercat sa incarce '$leaf', iar Windows $verb fisierul (nesemnat / nu respecta cerintele de semnatura). Asa arata un DLL de cheat injectat in joc; $state.$metaTxt" $evid $s.Last
+            }
+        } elseif ($s.File -match '(?i)\.sys$') {
+            Add-Finding HIGH 'Kernel' "Driver blocat de Windows: $leaf" "Windows $verb driverul (nesemnat, revocat sau pe lista de drivere vulnerabile). Cheat-urile kernel incearca astfel de drivere; $state.$metaTxt" $evid $s.Last
+        } elseif ($imp) {
+            Add-Finding HIGH 'Executie' "Program deghizat blocat de Windows: $leaf nu este $($imp.App)" "Windows $verb fisierul. $($imp.App) original este semnat de producator si nu e blocat, deci numele ascunde alt program; $state.$metaTxt" $evid $s.Last
+        } elseif ($kw) {
+            Add-Finding $kw.Severity 'Executie' "Program blocat de Windows: $leaf" "Potrivire '$($kw.Word)'. Windows $verb fisierul; $state.$metaTxt" $evid $s.Last
+        } elseif ($s.File -match '(?i)\.(exe|dll|asi|scr)$' -and (Test-UserWritablePath $s.File)) {
+            Add-Finding LOW 'Executie' "Program blocat de Smart App Control: $leaf" "Windows $verb un program nesemnat/necunoscut; $state. Si programe mici legitime sunt blocate: conteaza numele si momentul.$metaTxt" $evid $s.Last
+        }
+    }
+    Add-Finding INFO 'Sistem' 'Code Integrity / Smart App Control analizat' "$($ev.Count) evenimente, $($seen.Count) fisiere blocate sau auditate."
 }
 
 # ============================================================================
@@ -2641,6 +2738,14 @@ try {
         $ev = @(($g | ForEach-Object { ($_.Evidence -split ' \| ')[0] }) | Sort-Object -Unique)
         $lastW = ($g | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
         $Findings.Add([pscustomobject]@{ Severity = $sev; Category = $g[0].Category; Title = "$($g[0].Detail -replace "^.*?Potrivire '([^']+)'.*$", '$1') ($kind): $($g.Count) urme (instalare, rulari, scripturi)"; Detail = "Acelasi program apare in $($g.Count) locuri (executabilele instalarii, rulari, fisiere). De intrebat pentru ce il foloseste si daca are scripturi/macro-uri pentru FiveM."; Evidence = (($ev | Select-Object -First 20) -join ' || ') + $(if ($ev.Count -gt 20) { " || ... (+$($ev.Count - 20))" } else { '' }); When = $lastW })
+    }
+    # 3d. Same finding title on several rows (same program in several folders): one row
+    foreach ($g in @($Findings | Where-Object { $_.Severity -ne 'INFO' } | Group-Object { "$($_.Severity)|$($_.Category)|$($_.Title)" } | Where-Object Count -gt 1)) {
+        $items = @($g.Group)
+        foreach ($x in $items) { [void]$Findings.Remove($x) }
+        $evs = @($items | ForEach-Object { $_.Evidence } | Where-Object { $_ } | Sort-Object -Unique)
+        $lastS = ($items | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
+        $Findings.Add([pscustomobject]@{ Severity = $items[0].Severity; Category = $items[0].Category; Title = "$($items[0].Title) [$($items.Count) locatii]"; Detail = $items[0].Detail; Evidence = $evs -join ' || '; When = $lastS })
     }
 } catch { $Notes.Add("Post-procesarea constatarilor a esuat: $($_.Exception.Message)") }
 # ============================================================================
