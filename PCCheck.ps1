@@ -36,6 +36,7 @@ param(
     [switch]$DevNoAdmin,
     [int[]]$DevHandleTarget = @(),
     [string]$HashList = '',
+    [string]$Key = '',
     [string]$DevFiveMApp = ''
 )
 
@@ -1190,6 +1191,46 @@ function Convert-DevicePath([string]$Path) {
 }
 
 # ============================================================================
+#  SESSION KEY (from staff): signed with the staff private key, valid a few minutes.
+#  Without a valid key the check does not start, so it cannot be run (or rehearsed against)
+#  outside a staff-led check, and an old or pre-made report cannot be passed off as this one.
+# ============================================================================
+$StaffPublicKey = 'RUNTMSAAAACM+qagmXyJ77Co9YnHLjwMkEP5bTlXOTg0WdN4RIEHcPb6J/p0eBHJb27awX12DnwOZymaorUHC1BKjLs8BwqE'
+$SessionKeyId = $null; $SessionKeyExpires = $null
+function Test-SessionKey([string]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Token)) { return 'lipsa' }
+    try {
+        $b64 = $Token.Trim().Replace('-', '+').Replace('_', '/')
+        while ($b64.Length % 4) { $b64 += '=' }
+        $raw = [Convert]::FromBase64String($b64)
+        if ($raw.Length -ne 72) { return 'format gresit' }
+        $payload = [byte[]]$raw[0..7]; $sig = [byte[]]$raw[8..71]
+        Add-Type -AssemblyName System.Core
+        $pk = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($StaffPublicKey), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+        $ec = New-Object System.Security.Cryptography.ECDsaCng($pk)
+        $ec.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
+        if (-not $ec.VerifyData($payload, $sig)) { return 'semnatura invalida (cheie falsa sau modificata)' }
+        $eb = [byte[]]$payload[4..7]; [Array]::Reverse($eb)
+        $exp = [DateTimeOffset]::FromUnixTimeSeconds([BitConverter]::ToUInt32($eb, 0)).LocalDateTime
+        $now = Get-Date
+        if ($exp -lt $now.AddMinutes(-2)) { return ('expirata la {0:HH:mm}' -f $exp) }
+        if ($exp -gt $now.AddMinutes(62)) { return 'valabilitate prea lunga (ceasul PC-ului e gresit?)' }
+        $script:SessionKeyId = -join ($payload[0..3] | ForEach-Object { $_.ToString('X2') })
+        $script:SessionKeyExpires = $exp
+        return 'ok'
+    } catch { return 'format gresit' }
+}
+$keyState = Test-SessionKey $Key
+if ($keyState -ne 'ok') {
+    Write-Host ''
+    Write-Host "  PC Check NU porneste: cheia de la staff este $keyState." -ForegroundColor Red
+    Write-Host '  Cere membrului staff o comanda noua (cheia e valabila doar cateva minute).' -ForegroundColor Yellow
+    Write-Host ''
+    if (-not $AcceptConsent) { Start-Sleep -Seconds 15 }
+    return
+}
+$CheckId = $SessionKeyId
+# ============================================================================
 #  ELEVATION + CONSENT
 # ============================================================================
 if (-not (Test-IsAdmin) -and -not $DevNoAdmin) {
@@ -1203,6 +1244,7 @@ if (-not (Test-IsAdmin) -and -not $DevNoAdmin) {
         if ($SkipUsn) { $argList += '-SkipUsn' }
         if ($NoGameMemory) { $argList += '-NoGameMemory' }
         if ($HashList) { $argList += @('-HashList', "`"$HashList`"") }
+        if ($Key) { $argList += @('-Key', $Key) }
         try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -Wait } catch {
             Write-Host 'Elevarea a fost refuzata. PC Check nu poate rula fara Administrator.' -ForegroundColor Red
         }
@@ -2284,6 +2326,8 @@ Invoke-Section 'Istoric lung (Amcache cu SHA1, SRUM 30 zile + trafic, Jump Lists
 # Optional list of known cheat hashes (SHA1 or SHA256, one per line, "hash name"),
 # from a local file or an https URL given by the staff. Only DOWNLOADED, nothing is sent.
 $KnownHashes = @{}
+# default: the official list next to the official script
+if (-not $HashList) { $HashList = 'https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/hashes.txt' }
 if ($HashList) {
     try {
         $raw = if ($HashList -match '^https://') { (Invoke-WebRequest -Uri $HashList -UseBasicParsing -TimeoutSec 20).Content } else { [IO.File]::ReadAllText($HashList) }
@@ -2715,13 +2759,14 @@ $content = [ordered]@{
     findings = @($sorted | ForEach-Object { [ordered]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title; detail = $_.Detail; evidence = $_.Evidence; when = $_.When } })
     sections = $SectionLog.ToArray()
     notes = @($Notes | ForEach-Object { Hide-Personal $_ })
+    session = [ordered]@{ keyId = $SessionKeyId; keyExpires = $(if ($SessionKeyExpires) { $SessionKeyExpires.ToString('yyyy-MM-dd HH:mm') } else { '' }) }
 }
 $contentJson = (ConvertTo-Json -InputObject $content -Depth 6 -Compress).Replace('</', '<\/')
 $sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($contentJson))
 $sealHex = (-join ($sha | ForEach-Object { $_.ToString('X2') })).Substring(0, 16)
 $seal = '{0}-{1}-{2}-{3}' -f $sealHex.Substring(0, 4), $sealHex.Substring(4, 4), $sealHex.Substring(8, 4), $sealHex.Substring(12, 4)
 $meta = [ordered]@{
-    id = $CheckId; version = $ScriptVersion; seal = $seal; scriptHash = $ScriptHash
+    id = $CheckId; version = $ScriptVersion; seal = $seal; scriptHash = $ScriptHash; keyId = $SessionKeyId
     started = $CheckStart.ToString('yyyy-MM-dd HH:mm:ss'); durationSec = [int]$duration.TotalSeconds; lookbackDays = $LookbackDays
     os = $(if ($osInfo) { "$($osInfo.Caption) ($($osInfo.BuildNumber))" } else { 'Windows' })
     admin = $isAdmin; fivemRunning = ($FiveMPids.Count -gt 0)
@@ -3149,7 +3194,7 @@ foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' } | Se
 Write-Host ''
 Write-Host "  Checklist pentru staff: $($checklist.Count) pasi in raport (sectiunea 05)." -ForegroundColor Gray
 Write-Host "  Raport:   $(Hide-Personal $reportPath)" -ForegroundColor White
-Write-Host "  ID:       $CheckId" -ForegroundColor White
+Write-Host "  ID:       $CheckId   (cheia de sesiune data de staff)" -ForegroundColor White
 Write-Host "  SIGILIU:  $seal" -ForegroundColor White
 Write-Host "  SHA256:   $hash" -ForegroundColor DarkGray
 Write-Host "  SCRIPT:   $ScriptHash" -ForegroundColor DarkGray
