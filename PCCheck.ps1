@@ -59,8 +59,18 @@ try {
 if (-not $ScriptPath -and $selfText) {
     $tmpRun = Join-Path $env:TEMP ('pcc_run_{0}.ps1' -f [guid]::NewGuid().ToString('N').Substring(0, 8))
     [IO.File]::WriteAllText($tmpRun, $selfText, (New-Object System.Text.UTF8Encoding $false))
+    # Pasted into an open PowerShell window (no -EP Bypass): the default policy would refuse the
+    # temp file. Allow it for THIS window only and restore the previous value afterwards.
+    $prevEp = $null
+    try {
+        $prevEp = Get-ExecutionPolicy -Scope Process
+        if ((Get-ExecutionPolicy) -notin @('Bypass', 'Unrestricted')) { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop }
+    } catch { }
     try { & $tmpRun @PSBoundParameters }
-    finally { Start-Sleep -Milliseconds 200; Remove-Item -LiteralPath $tmpRun -Force -ErrorAction SilentlyContinue }
+    finally {
+        Start-Sleep -Milliseconds 200; Remove-Item -LiteralPath $tmpRun -Force -ErrorAction SilentlyContinue
+        if ($null -ne $prevEp) { try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy $prevEp -Force -ErrorAction Stop } catch { } }
+    }
     return
 }
 
@@ -1401,6 +1411,53 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
         }
     }
 
+    # Inspection tools made unusable (PowerShell, CMD, Task Manager, Regedit): an explicit Deny on
+    # the file, an IFEO Debugger, a DisallowRun entry or a policy switch. A "self-destruct" does
+    # this so the PC check cannot be started again. A normal PC has none of these.
+    $sysDir = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Join-Path $env:SystemRoot 'Sysnative' } else { Join-Path $env:SystemRoot 'System32' }
+    $toolFiles = @(
+        (Join-Path $sysDir 'WindowsPowerShell\v1.0\powershell.exe'), (Join-Path $sysDir 'WindowsPowerShell\v1.0\powershell_ise.exe'),
+        (Join-Path $sysDir 'cmd.exe'), (Join-Path $sysDir 'Taskmgr.exe'), (Join-Path $env:SystemRoot 'regedit.exe'),
+        (Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'), (Join-Path $env:SystemRoot 'SysWOW64\cmd.exe')
+    )
+    foreach ($tf in $toolFiles) {
+        if (-not (Test-Path -LiteralPath $tf -PathType Leaf)) { continue }
+        $shown = $tf -replace '(?i)\\Sysnative\\', '\System32\'
+        try {
+            $acl = Get-Acl -LiteralPath $tf -ErrorAction Stop
+            $deny = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Deny' })
+            if ($deny.Count -gt 0) {
+                Add-Finding HIGH 'Anti-forensic' "Instrument de verificare blocat: $(Split-Path $shown -Leaf) (permisiuni Deny)" 'Cineva a pus o interdictie (Deny) pe acest program al Windows, ca sa nu mai poata fi pornit. Windows nu face asta niciodata singur; este metoda folosita de "self-destruct"-uri ca sa impiedice PC check-ul.' ("$shown | " + (($deny | ForEach-Object { '{0}: Deny {1}' -f $_.IdentityReference, $_.FileSystemRights }) -join '; '))
+            }
+        } catch [System.UnauthorizedAccessException] {
+            Add-Finding HIGH 'Anti-forensic' "Instrument de verificare blocat: $(Split-Path $shown -Leaf) (permisiuni ilizibile)" 'Nici Administratorul nu poate citi permisiunile acestui program Windows: au fost modificate ca sa-l blocheze.' $shown
+        } catch { }
+    }
+    $toolNames = 'powershell.exe', 'powershell_ise.exe', 'pwsh.exe', 'cmd.exe', 'taskmgr.exe', 'regedit.exe', 'wt.exe', 'windowsterminal.exe', 'conhost.exe', 'mmc.exe', 'eventvwr.exe'
+    foreach ($ik in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options') {
+        foreach ($tn in $toolNames) {
+            $p = Get-ItemProperty -LiteralPath (Join-Path $ik $tn) -ErrorAction SilentlyContinue
+            if ($p -and "$($p.Debugger)".Trim()) { Add-Finding HIGH 'Anti-forensic' "Instrument de verificare deturnat: $tn (IFEO Debugger)" "La pornirea $tn Windows ruleaza in schimb '$($p.Debugger)': programul nu mai poate fi folosit pentru verificare." "$ik\$tn Debugger=$($p.Debugger)" }
+        }
+    }
+    foreach ($root in 'HKCU:', 'HKLM:') {
+        $exp = Get-ItemProperty -LiteralPath "$root\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ErrorAction SilentlyContinue
+        if ($exp -and $exp.DisallowRun -eq 1) {
+            $dl = Get-ItemProperty -LiteralPath "$root\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun" -ErrorAction SilentlyContinue
+            $vals = @(); if ($dl) { $vals = @($dl.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { "$($_.Value)" }) }
+            $hit = @($vals | Where-Object { $toolNames -contains $_.ToLowerInvariant() })
+            if ($hit.Count -gt 0) { Add-Finding HIGH 'Anti-forensic' 'Instrumente de verificare interzise prin politica (DisallowRun)' 'Explorer refuza sa porneasca aceste programe Windows: setare pusa ca sa impiedice verificarea.' "$root DisallowRun: $($hit -join ', ')" }
+        }
+        foreach ($pk in @(@("$root\Software\Policies\Microsoft\Windows\System", 'DisableCMD', 'CMD'), @("$root\Software\Microsoft\Windows\CurrentVersion\Policies\System", 'DisableTaskMgr', 'Task Manager'), @("$root\Software\Microsoft\Windows\CurrentVersion\Policies\System", 'DisableRegistryTools', 'Regedit'))) {
+            $v = (Get-ItemProperty -LiteralPath $pk[0] -Name $pk[1] -ErrorAction SilentlyContinue).($pk[1])
+            if ($v -and [int]$v -ge 1) { Add-Finding HIGH 'Anti-forensic' "$($pk[2]) dezactivat prin politica ($($pk[1]))" 'Setare care blocheaza un instrument de verificare; pe un PC personal nu o pune nimeni legitim.' "$($pk[0]) $($pk[1])=$v" }
+        }
+    }
+    Get-ChildItem 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        $ip = (Get-ItemProperty -LiteralPath $_.PSPath -Name ItemData -ErrorAction SilentlyContinue).ItemData
+        if ($ip -and "$ip" -match '(?i)(powershell|pwsh|cmd\.exe|taskmgr|regedit)' -and $_.PSPath -match '\\0\\Paths\\') { Add-Finding HIGH 'Anti-forensic' 'Instrument de verificare blocat prin Software Restriction Policies' 'O regula SRP interzice pornirea unui instrument Windows folosit la verificare.' "$ip" }
+    }
+
     # Trace-keeping services restarted after boot: restarting PcaSvc / DPS / Dnscache / SysMain
     # empties exactly the memory this check reads (a known "clean before screenshare" trick).
     $restarted = @()
@@ -1426,16 +1483,38 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
         $pref = Get-MpPreference -ErrorAction Stop
         foreach ($p in @($pref.ExclusionPath)) {
             if ($p -and $p -notmatch '^N/A') {
-                $sev = 'MEDIUM'; if (Find-Keyword $p) { $sev = 'HIGH' }
-                Add-Finding $sev 'Defender' 'Excludere Defender (folder)' 'Cheat-urile cer des excluderi ca sa nu fie sterse.' $p
+                $pt = "$p".Trim().TrimEnd('\')
+                if ($pt -match '^[A-Za-z]:$' -or $pt -match '^%?(SystemDrive|USERPROFILE|ProgramData|windir|SystemRoot)%?$' -or $pt -ieq $env:USERPROFILE.TrimEnd('\') -or $pt -ieq $env:SystemRoot.TrimEnd('\')) {
+                    Add-Finding HIGH 'Defender' 'Excludere Defender pe tot discul / profilul' 'Defender nu mai scaneaza nimic din aceasta locatie (tot discul, profilul sau Windows). Niciun program legit nu cere asa ceva; e folosit ca un cheat sa nu fie sters sau detectat.' $p
+                } else {
+                    $sev = 'MEDIUM'; if (Find-Keyword $p) { $sev = 'HIGH' }
+                    Add-Finding $sev 'Defender' 'Excludere Defender (folder)' 'Cheat-urile cer des excluderi ca sa nu fie sterse.' $p
+                }
             }
         }
         foreach ($p in @($pref.ExclusionProcess)) { if ($p -and $p -notmatch '^N/A') { Add-Finding MEDIUM 'Defender' 'Excludere Defender (proces)' '' $p } }
-        foreach ($p in @($pref.ExclusionExtension)) { if ($p -and $p -notmatch '^N/A') { Add-Finding MEDIUM 'Defender' 'Excludere Defender (extensie)' '' $p } }
+        foreach ($p in @($pref.ExclusionExtension)) {
+            if ($p -and $p -notmatch '^N/A') {
+                if ("$p".Trim().TrimStart('*').TrimStart('.') -match '^(?i)(dll|exe|sys|asi|scr|bat|cmd|ps1|ahk|lua)$') {
+                    Add-Finding HIGH 'Defender' 'Excludere Defender pe tip de executabil' "Defender nu mai scaneaza NICIUN fisier .$("$p".Trim().TrimStart('*').TrimStart('.')) de pe PC: un cheat (DLL/loader) nu mai poate fi detectat nicaieri." $p
+                } else { Add-Finding MEDIUM 'Defender' 'Excludere Defender (extensie)' '' $p }
+            }
+        }
         $det = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -ge $Since })
         foreach ($d in $det) {
             $threat = Get-MpThreat -ThreatID $d.ThreatID -ErrorAction SilentlyContinue
-            $res = ($d.Resources | Where-Object { $_ -match '(?i)file:_' } | Select-Object -First 3) -join '; '
+            $resAll = @(@($d.Resources) + @($threat.Resources) | Where-Object { $_ } | ForEach-Object { "$_" -replace '^(?i)(file|process|regkey|containerfile|cmdline):_', '' -replace '(?i)(-Key\s+)\S+', '$1<cheie>' } | Select-Object -Unique)
+            # Defender's ML sometimes flags the PC check's OWN launch command (powershell -EP Bypass +
+            # irm/scriptblock) as Trojan:Win32/Commando etc. and kills it: then Win+R shows "Windows
+            # cannot access the specified device, path, or file". That is not a cheat trace.
+            if (@($resAll | Where-Object { $_ -match '(?i)fivem-pccheck|PCCheck\.ps1|pcc_run_' }).Count -gt 0 -and @($resAll | Where-Object { $_ -notmatch '(?i)fivem-pccheck|PCCheck\.ps1|pcc_run_|powershell\.exe$' }).Count -eq 0) {
+                Add-Finding INFO 'Defender' ("Defender a blocat comanda PC check-ului ({0})" -f $threat.ThreatName) 'Fals pozitiv: Defender a oprit chiar comanda de pornire a acestei verificari (eroarea "Windows cannot access the specified device, path, or file" la Win+R). Nu este o urma de cheat; nu se ia in calcul.' (($resAll | Select-Object -First 1) -join '') $d.InitialDetectionTime
+                continue
+            }
+            $res = ($resAll | Select-Object -First 3) -join '; '
+            if ($d.ProcessName -and $d.ProcessName -notmatch '^(?i)unknown$') { $res = ("$res; proces: $($d.ProcessName)").TrimStart('; ') }
+            $act = switch ([int]$d.ThreatStatusID) { 1 { 'doar detectat' } 2 { 'curatat' } 3 { 'pus in carantina' } 4 { 'sters' } 5 { 'PERMIS de utilizator' } 6 { 'blocat' } 102 { 'carantina ESUATA' } 103 { 'stergere ESUATA' } 104 { 'permitere esuata' } 105 { 'abandonat' } 107 { 'blocare ESUATA' } default { "status $($d.ThreatStatusID)" } }
+            $res = ("$res | actiune: $act").TrimStart(' |')
             $sev = 'MEDIUM'; if ((Find-Keyword "$($threat.ThreatName) $res") -or $threat.ThreatName -match '(?i)HackTool|GameHack|Cheat') { $sev = 'HIGH' }
             Add-Finding $sev 'Defender' ("Detectie Defender: {0}" -f $threat.ThreatName) 'Defender a detectat un fisier in perioada verificata.' $res $d.InitialDetectionTime
         }
@@ -2341,8 +2420,17 @@ Invoke-Section 'Istoric lung (Amcache cu SHA1, SRUM 30 zile + trafic, Jump Lists
             Add-Finding INFO 'Executie' 'Amcache analizat' "$($amRows.Count) executabile inventariate de Windows (cu SHA1); $kept relevante (locatii ale userului vazute in ultimele $LookbackDays zile, sau nume/metadate suspecte)."
         } elseif ($null -eq $LongHistory.Amcache) { $Notes.Add('Amcache nu a putut fi citit (shadow copy indisponibil sau format necunoscut).') }
         # ---- SRUM (SRUDB.dat, ESE database) ----
-        $sruDir = Join-Path $env:SystemRoot 'System32\sru'
-        if (Test-Path -LiteralPath (Join-Path $sruDir 'SRUDB.dat')) {
+        $sruDir = Join-Path $env:SystemRoot $(if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative\sru' } else { 'System32\sru' })
+        $sruFile = Get-Item -LiteralPath (Join-Path $sruDir 'SRUDB.dat') -ErrorAction SilentlyContinue
+        if ($sruFile) {
+            # SRUDB.dat is created once, when Windows is installed. Created again long after the
+            # install = the database (30 days of program history + network traffic) was deleted.
+            $osInst = $null; try { $osInst = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).InstallDate } catch { }
+            if ($osInst -and $sruFile.CreationTime -gt $osInst.AddDays(2) -and $sruFile.CreationTime -ge $Since) {
+                Add-Finding HIGH 'Anti-forensic' 'Baza de date SRUM recreata (istoric sters)' ("SRUDB.dat a fost creat din nou la {0:yyyy-MM-dd HH:mm}, desi Windows e instalat din {1:yyyy-MM-dd}: istoricul de 30 de zile al programelor si traficului a fost sters." -f $sruFile.CreationTime, $osInst) ('SRUDB.dat creat {0:yyyy-MM-dd HH:mm:ss}' -f $sruFile.CreationTime) $sruFile.CreationTime
+            }
+        }
+        if ($sruFile) {
             $sw = Join-Path $work 'sru'; New-Item -ItemType Directory -Force -Path $sw | Out-Null
             Get-ChildItem -LiteralPath $sruDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)^(SRUDB\.dat|SRU.*\.(log|chk|jrs))$' } | ForEach-Object {
                 & esentutl.exe /y $_.FullName /vss /d (Join-Path $sw $_.Name) 2>&1 | Out-Null
@@ -2852,10 +2940,12 @@ if ($isAdmin) {
     Add-Validity "Jurnal NTFS pe $($env:SystemDrive)" $(if ($usnC.Ok) { 'ok' } elseif ($usnC.Error -eq 1179) { 'fail' } else { 'warn' }) $(if ($usnC.Ok) { 'Stergerile de fisiere pot fi verificate.' } elseif ($usnC.Error -eq 1179) { 'Jurnalul lipseste: stergerile nu pot fi verificate.' } else { "Eroare $($usnC.Error)." })
 }
 if ($isAdmin) {
-    $lhOk = ($null -ne $LongHistory.Amcache) -and ($null -ne $LongHistory.Srum)
-    $lhMissing = @(); if ($null -eq $LongHistory.Amcache) { $lhMissing += 'Amcache' }; if ($null -eq $LongHistory.Srum) { $lhMissing += 'SRUM' }
-    Add-Validity 'Istoric lung (Amcache, SRUM)' $(if ($lhOk) { 'ok' } else { 'warn' }) $(if ($lhOk) { "Amcache: $($LongHistory.Amcache) fisiere; SRUM: $($LongHistory.Srum) programe." } else { "Necitit: $($lhMissing -join ', '). Urmele mai vechi de cateva zile pot lipsi." })
+    $lhOk = ($LongHistory.Amcache -gt 0) -and ($LongHistory.Srum -gt 0)
+    $lhMissing = @(); if (-not ($LongHistory.Amcache -gt 0)) { $lhMissing += 'Amcache' }; if (-not ($LongHistory.Srum -gt 0)) { $lhMissing += 'SRUM' }
+    Add-Validity 'Istoric lung (Amcache, SRUM)' $(if ($lhOk) { 'ok' } else { 'warn' }) $(if ($lhOk) { "Amcache: $($LongHistory.Amcache) fisiere; SRUM: $($LongHistory.Srum) programe." } else { "Necitit sau gol: $($lhMissing -join ', '). Urmele mai vechi de cateva zile pot lipsi (o citire esuata NU este dovada de stergere)." })
 }
+$is32on64 = [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
+Add-Validity 'PowerShell 64-bit standard' $(if ($is32on64) { 'warn' } else { 'ok' }) $(if ($is32on64) { "A rulat in PowerShell 32-bit ($($Host.Name)): unele chei de registry si fisiere de sistem se citesc altfel, rezultatul poate fi incomplet." } else { "Gazda: $($Host.Name)." })
 Add-Validity 'Lista de hash-uri de cheat-uri' $(if ($KnownHashes.Count -gt 0) { 'ok' } else { 'warn' }) $(if ($KnownHashes.Count -gt 0) { "$($KnownHashes.Count) hash-uri comparate (fisiere existente + Amcache)." } else { $(if ($HashList) { 'Lista data este goala (0 hash-uri): adaugati cheat-uri confiscate cu Add-CheatHash.ps1.' } else { 'Nu a fost data o lista (-HashList): cheat-urile redenumite se prind doar dupa comportament si metadate.' }) })
 $failedSections = @($SectionLog | Where-Object { -not $_.ok })
 Add-Validity 'Toate modulele de verificare au rulat' $(if ($failedSections.Count -eq 0) { 'ok' } else { 'warn' }) $(if ($failedSections.Count -eq 0) { "$($SectionLog.Count) module rulate." } else { "Esuate: $(($failedSections | ForEach-Object name) -join '; ')" })
@@ -2950,6 +3040,7 @@ $meta = [ordered]@{
     started = $CheckStart.ToString('yyyy-MM-dd HH:mm:ss'); durationSec = [int]$duration.TotalSeconds; lookbackDays = $LookbackDays
     os = $(if ($osInfo) { "$($osInfo.Caption) ($($osInfo.BuildNumber))" } else { 'Windows' })
     admin = $isAdmin; fivemRunning = ($FiveMPids.Count -gt 0)
+    psHost = "$($Host.Name) $(if ([Environment]::Is64BitProcess) { '64-bit' } else { '32-bit' })"
 }
 $metaJson = (ConvertTo-Json -InputObject $meta -Depth 3 -Compress).Replace('</', '<\/')
 
