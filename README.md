@@ -5,30 +5,31 @@ nu ia fisiere personale si se sterge singur dupa rulare. Pe Desktop ramane doar 
 
 ## Cum se ruleaza
 
-**Varianta 1: Win+R (recomandat, nu lasa nimic pe disc)**
-Pune `PCCheck.ps1` pe un host al vostru (GitHub raw, site-ul serverului). Jucatorul apasa Win+R,
-lipeste comanda si apasa **Ctrl+Shift+Enter** (porneste ca Administrator):
+### Cheia de sesiune (obligatorie)
+
+PC check-ul porneste **doar cu o cheie data de staff**, semnata cu cheia privata a staff-ului si valabila
+cateva minute. Fara cheie valida (lipsa, expirata, falsa sau modificata) scriptul se opreste. ID-ul cheii
+devine ID-ul verificarii si apare in raport, sub sigiliu.
+
+**Pe PC-ul staff-ului**, in folderul `Documents\PCCheck-Staff` (contine `staff-private.key`):
 
 ```powershell
-powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1)))"
+.\New-SessionKey.ps1
 ```
 
-Scriptul ruleaza din memorie, deci nu exista fisier de sters. Jucatorul nu are o copie pe care sa o editeze inainte.
+Comanda completa pentru jucator e copiata in clipboard. O trimiti jucatorului; el apasa **Win+R**, lipeste si
+apasa **Ctrl+Shift+Enter** (Administrator). `-Minutes 30` pentru o cheie valabila mai mult (maxim 60).
 
-**Varianta 2: fisiere (.cmd + .ps1)**
-Jucatorul primeste `Start-PCCheck.cmd` si `PCCheck.ps1` in acelasi folder si da dublu-click pe `.cmd`.
-Scriptul cere Administrator (UAC), ruleaza, apoi sterge ambele fisiere.
+- `staff-private.key` e **secreta**: o dai doar staff-ului de incredere, pe canal privat. Nu o urca niciodata pe GitHub.
+- Daca cheia privata scapa: `.\New-SessionKey.ps1 -Init` intr-un folder nou, pui noua cheie publica in
+  `PCCheck.ps1` (`$StaffPublicKey`) si urci scriptul. Cheile vechi nu mai merg.
+- Pe stream verifici: **ID** = cheia generata de tine, **SCRIPT** = amprenta oficiala.
 
-**Varianta 3: direct din PowerShell (admin)**
+**Varianta cu fisiere:** jucatorul primeste `Start-PCCheck.cmd` + `PCCheck.ps1`, da dublu-click si lipeste cheia
+(doar partea de dupa `-Key`).
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\PCCheck.ps1
-```
-
-Parametri: `-LookbackDays 7` (perioada analizata), `-ReportDir`, `-SkipUsn` (mai rapid),
-`-NoSelfDelete` (pentru testare), `-NoOpen` (nu deschide raportul automat),
-`-HashList <fisier sau URL https>` (lista de hash-uri de cheat-uri, vezi mai jos).
-
+Parametri (pentru teste): `-LookbackDays 7`, `-ReportDir`, `-SkipUsn`, `-NoSelfDelete`, `-NoOpen`,
+`-HashList <fisier sau URL>` (implicit lista oficiala `hashes.txt` de pe GitHub).
 ### Lista de hash-uri (cheat-uri redenumite)
 
 Un cheat redenumit (`svchost_helper.exe`) nu se prinde dupa nume. Cu `-HashList`, scriptul compara
@@ -46,7 +47,7 @@ pe hostul vostru. Lista doar se **descarca**, nimic nu se trimite de pe PC-ul ju
 Scriptul nu vine cu hash-uri incluse: nu public hash-uri pe care nu le-am verificat.
 
 ```powershell
-powershell -NoP -EP Bypass -C "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1))) -HashList https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/hashes.txt"
+Lista oficiala `hashes.txt` din repo se incarca automat; `-HashList` doar daca folositi alta lista.
 ```
 
 ### Amprenta scriptului
