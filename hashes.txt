@@ -1,2 +1,3 @@
 # Lista de hash-uri de cheat-uri (SHA1 sau SHA256), cate unul pe linie: <hash>  <nume>
 # Adaugati cu: .\Add-CheatHash.ps1 -Path <fisier confiscat> -Name "<nume cheat>"
+23505827c2f09fc64dde44d9bb35cd16a4b782cf  Loader deghizat in AnyDesk.exe (Trojan:Win64/Tedy.BAO!MTB, confirmat de staff 2026-12-18)
