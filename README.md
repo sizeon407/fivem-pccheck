@@ -1,7 +1,9 @@
 # FiveM PC Check
 
-Verificare locala, **doar citire**, pentru PC check-uri pe servere FiveM. Nu trimite nimic pe internet,
-nu ia fisiere personale si se sterge singur dupa rulare. Pe Desktop ramane doar raportul HTML.
+Verificare locala, **doar citire**, pentru PC check-uri pe servere FiveM. Nu ia fisiere personale si se
+sterge singur dupa rulare. Raportul HTML (cu numele userului si al PC-ului mascate) este trimis automat
+staff-ului serverului, doar pentru cheia de sesiune data de staff; o copie ramane pe Desktop.
+Jucatorul vede asta pe ecranul de consimtamant, inainte sa accepte. `-NoUpload` opreste trimiterea.
 
 ## Cum se ruleaza
 
