@@ -1330,6 +1330,8 @@ function Convert-DevicePath([string]$Path) {
 #  outside a staff-led check, and an old or pre-made report cannot be passed off as this one.
 # ============================================================================
 $StaffPublicKey = 'RUNTMSAAAACM+qagmXyJ77Co9YnHLjwMkEP5bTlXOTg0WdN4RIEHcPb6J/p0eBHJb27awX12DnwOZymaorUHC1BKjLs8BwqE'
+# Keys made on the staff web page (promoter.onyxrp.ro/pccheck) are signed with a separate site key
+$SitePublicKey = 'RUNTMSAAAADRpEW7vk3wQn+gfrP+QB98x38A6MyvNnnkjAjMifjeE+EuLUYnVte/4Mymvy1jXikE5Y2jeyRpSAT8Ck9jcm2J'
 # Keys cancelled by staff before they expire (8-hex key ID, as printed by New-SessionKey.ps1)
 $RevokedKeyIds = @('E2E5F03E')
 $SessionKeyId = $null; $SessionKeyExpires = $null; $SessionDiscord = ''
@@ -1347,10 +1349,15 @@ function Test-SessionKey([string]$Token) {
         }
         $payload = [byte[]]$raw[0..($plen - 1)]; $sig = [byte[]]$raw[$plen..($raw.Length - 1)]
         Add-Type -AssemblyName System.Core
-        $pk = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($StaffPublicKey), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
-        $ec = New-Object System.Security.Cryptography.ECDsaCng($pk)
-        $ec.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
-        if (-not $ec.VerifyData($payload, $sig)) { return 'semnatura invalida (cheie falsa sau modificata)' }
+        $signedOk = $false
+        foreach ($blob in @($StaffPublicKey, $SitePublicKey)) {
+            if (-not $blob) { continue }
+            $pk = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($blob), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+            $ec = New-Object System.Security.Cryptography.ECDsaCng($pk)
+            $ec.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
+            if ($ec.VerifyData($payload, $sig)) { $signedOk = $true; break }
+        }
+        if (-not $signedOk) { return 'semnatura invalida (cheie falsa sau modificata)' }
         $kid = -join ($payload[0..3] | ForEach-Object { $_.ToString('X2') })
         if ($RevokedKeyIds -contains $kid) { return "anulata de staff (ID $kid)" }
         $eb = [byte[]]$payload[4..7]; [Array]::Reverse($eb)
@@ -1455,10 +1462,17 @@ function Send-ToStaff([string]$What, [byte[]]$Body, [string]$Type, [int]$Timeout
     } catch {
         $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
         if ($code -eq 409) { return 'deja' }
+        if ($code -eq 410) { return 'anulata' }
         return "esuat$(if ($code) { " (cod $code)" } else { ' (fara conexiune)' })"
     }
 }
 $startSent = Send-ToStaff 'start' ([Text.Encoding]::ASCII.GetBytes('{}')) 'application/json' 10
+if ($startSent -eq 'anulata') {
+    Write-Host "  Cheia $CheckId a fost anulata de staff. Cere o cheie noua." -ForegroundColor Red
+    [ReignPcCheck.Native]::RestoreConsoleMode($ConsoleMode)
+    if (-not $AcceptConsent) { Start-Sleep -Seconds 10 }
+    return
+}
 if ($startSent -eq 'ok') { Write-Host '  Staff-ul a fost anuntat ca verificarea a pornit.' -ForegroundColor DarkGray }
 elseif ($startSent -ne 'oprit') { Write-Host "  Anuntul catre staff nu a putut fi trimis: $startSent. Verificarea continua." -ForegroundColor DarkYellow }
 Write-Host ''
