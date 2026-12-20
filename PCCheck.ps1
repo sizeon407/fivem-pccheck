@@ -34,6 +34,7 @@ param(
     [switch]$NoOpen,
     [switch]$NoGameMemory,
     [switch]$DevNoAdmin,
+    [switch]$NoUpload,
     [int[]]$DevHandleTarget = @(),
     [string]$HashList = '',
     [string]$Key = '',
@@ -1390,6 +1391,7 @@ if (-not (Test-IsAdmin) -and -not $DevNoAdmin) {
         if ($NoSelfDelete) { $argList += '-NoSelfDelete' }
         if ($SkipUsn) { $argList += '-SkipUsn' }
         if ($NoGameMemory) { $argList += '-NoGameMemory' }
+        if ($NoUpload) { $argList += '-NoUpload' }
         if ($HashList) { $argList += @('-HashList', "`"$HashList`"") }
         if ($Key) { $argList += @('-Key', $Key) }
         try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -Wait } catch {
@@ -1421,7 +1423,11 @@ Write-Host '  Ce NU colecteaza:' -ForegroundColor Gray
 Write-Host '   - fisiere personale, poze, documente, istoric browser, parole, conturi'
 Write-Host '   - screenshot-uri, IP, serial-uri hardware / HWID; numele userului si al PC-ului sunt mascate'
 Write-Host '   - documente deschise: din Jump Lists se extrag DOAR cai de executabile si arhive cu nume de cheat'
-Write-Host '   - NU trimite nimic pe internet. Raportul ramane doar pe Desktop-ul tau.'
+Write-Host ''
+Write-Host '  Ce se trimite:' -ForegroundColor Gray
+Write-Host '   - raportul de mai sus (fara datele personale de mai sus) este trimis AUTOMAT staff-ului'
+Write-Host '     serverului, la pornire un semnal "verificare pornita" si la final raportul.'
+Write-Host '     O copie ramane si pe Desktop-ul tau.'
 Write-Host ''
 if (-not $AcceptConsent) {
     # Tolerant answer (spaces, punctuation, "Da", "ok"); asks again instead of cancelling on a typo
@@ -1435,6 +1441,26 @@ if (-not $AcceptConsent) {
     }
     if (-not $accepted) { Write-Host '  Verificare anulata: consimtamantul nu a fost dat.' -ForegroundColor Yellow; Start-Sleep -Seconds 10; return }
 }
+Write-Host ''
+
+# Automatic delivery to staff (relay on the staff server: accepts only this signed session key,
+# once; forwards to the owner on Discord). Failure never stops the check: the report stays local.
+$RelayUrl = 'https://promoter.onyxrp.ro/pccheck'
+function Send-ToStaff([string]$What, [byte[]]$Body, [string]$Type, [int]$Timeout) {
+    if ($NoUpload -or -not $Key) { return 'oprit' }
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    try {
+        $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$RelayUrl/$What" -Headers @{ 'X-PCC-Key' = $Key.Trim() } -Body $Body -ContentType $Type -TimeoutSec $Timeout -ErrorAction Stop
+        return 'ok'
+    } catch {
+        $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($code -eq 409) { return 'deja' }
+        return "esuat$(if ($code) { " (cod $code)" } else { ' (fara conexiune)' })"
+    }
+}
+$startSent = Send-ToStaff 'start' ([Text.Encoding]::ASCII.GetBytes('{}')) 'application/json' 10
+if ($startSent -eq 'ok') { Write-Host '  Staff-ul a fost anuntat ca verificarea a pornit.' -ForegroundColor DarkGray }
+elseif ($startSent -ne 'oprit') { Write-Host "  Anuntul catre staff nu a putut fi trimis: $startSent. Verificarea continua." -ForegroundColor DarkYellow }
 Write-Host ''
 
 # ============================================================================
@@ -3900,6 +3926,13 @@ Write-Host "  SHA256:   $hash" -ForegroundColor DarkGray
 Write-Host "  SCRIPT:   $ScriptHash" -ForegroundColor DarkGray
 Write-Host '  Staff: amprenta SCRIPT trebuie sa fie identica cu cea a fisierului oficial (Get-FileHash PCCheck.ps1).' -ForegroundColor DarkGray
 Write-Host '  Staff: noteaza ID-ul si SIGILIUL acum; raportul primit trebuie sa arate acelasi sigiliu, cu stare INTACT.' -ForegroundColor DarkGray
+$sent = Send-ToStaff 'report' ([IO.File]::ReadAllBytes($reportPath)) 'text/html; charset=utf-8' 60
+switch -Wildcard ($sent) {
+    'ok' { Write-Host '  Raportul a fost trimis automat staff-ului.' -ForegroundColor Green }
+    'deja' { Write-Host '  Raportul pentru aceasta cheie a fost deja trimis.' -ForegroundColor Gray }
+    'oprit' { }
+    default { Write-Host "  Raportul NU a putut fi trimis automat ($sent). Trimite-l manual staff-ului: $(Hide-Personal $reportPath)" -ForegroundColor Yellow }
+}
 if (-not $NoOpen) { try { Start-Process $reportPath } catch { } }
 
 # ============================================================================
