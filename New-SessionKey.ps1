@@ -7,6 +7,8 @@
   Use (in this folder):
      .\New-SessionKey.ps1              -> key valid 15 minutes, player command copied to clipboard
      .\New-SessionKey.ps1 -Minutes 30
+     .\New-SessionKey.ps1 -Discord numejucator   -> the Discord name is signed into the key and shown in
+                                                   the report (the player cannot change it)
 
   First setup (once, by the server owner):
      .\New-SessionKey.ps1 -Init        -> creates staff-private.key and prints the public key
@@ -16,7 +18,8 @@
 param(
     [ValidateRange(1, 60)][int]$Minutes = 15,
     [string]$KeyFile = (Join-Path $PSScriptRoot 'staff-private.key'),
-    [string]$ScriptUrl = 'https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1',
+    [ValidatePattern('^[A-Za-z0-9._]{2,32}$')][string]$Discord = '',
+    [string]$ScriptUrl ='https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/PCCheck.ps1',
     [switch]$Init
 )
 $ErrorActionPreference = 'Stop'
@@ -48,14 +51,18 @@ $id = New-Object byte[] 4
 $exp = [DateTimeOffset]::UtcNow.AddMinutes($Minutes).ToUnixTimeSeconds()
 $expB = [BitConverter]::GetBytes([uint32]$exp); [Array]::Reverse($expB)
 $payload = [byte[]]($id + $expB)
+# optional: 1 byte length + Discord name (ASCII), signed together with ID and expiry
+if ($Discord) { $nb = [Text.Encoding]::ASCII.GetBytes($Discord.ToLowerInvariant()); $payload = [byte[]]($payload + [byte[]]@([byte]$nb.Length) + $nb) }
 $sig = $ec.SignData($payload)
 $token = ConvertTo-B64Url ([byte[]]($payload + $sig))
 $keyId = -join ($id | ForEach-Object { $_.ToString('X2') })
+# local staff log: which key was made for whom (stays on the staff PC, next to the generator)
+try { Add-Content -LiteralPath (Join-Path (Split-Path $KeyFile -Parent) 'session-keys.log') -Value ('{0:yyyy-MM-dd HH:mm}  {1}  {2} min  {3}' -f (Get-Date), $keyId, $Minutes, $(if ($Discord) { $Discord.ToLowerInvariant() } else { '-' })) -Encoding UTF8 } catch { }
 
 $cmd = "powershell -NoP -EP Bypass -C `"&([scriptblock]::Create((irm $ScriptUrl)))-Key $token`""
 try { Set-Clipboard -Value $cmd } catch { }
 Write-Host ''
-Write-Host "  Cheie: $keyId   valabila pana la $([DateTimeOffset]::FromUnixTimeSeconds($exp).LocalDateTime.ToString('HH:mm'))  ($Minutes min)" -ForegroundColor Green
+Write-Host "  Cheie: $keyId   valabila pana la $([DateTimeOffset]::FromUnixTimeSeconds($exp).LocalDateTime.ToString('HH:mm'))  ($Minutes min)$(if ($Discord) { "   Discord: $($Discord.ToLowerInvariant())" })" -ForegroundColor Green
 Write-Host '  Comanda pentru jucator (COPIATA in clipboard): Win+R, lipeste, Ctrl+Shift+Enter' -ForegroundColor Gray
 Write-Host ''
 Write-Output $cmd
@@ -66,4 +73,4 @@ Write-Host '  Daca Win+R da "Windows cannot access the specified device, path, o
 Write-Host '  (fals pozitiv). Atunci: Start > PowerShell > Run as administrator, si lipeste in fereastra:' -ForegroundColor Yellow
 Write-Host ''
 Write-Host "& ([scriptblock]::Create((irm $ScriptUrl))) -Key $token"
-if ($cmd.Length -gt 259) { Write-Host "  ATENTIE: comanda are $($cmd.Length) caractere; Win+R accepta maxim 259. Foloseste un terminal PowerShell." -ForegroundColor Yellow }
+if ($cmd.Length -gt 259) { Write-Host ''; Write-Host "  ATENTIE: cu numele de Discord comanda are $($cmd.Length) caractere, iar Win+R accepta maxim 259." -ForegroundColor Yellow; Write-Host '  Jucatorul foloseste a doua comanda: Start > PowerShell > Run as administrator, lipeste.' -ForegroundColor Yellow }
