@@ -127,7 +127,30 @@ $LegitTempDrivers = @(
     @{ Svc = '^FACEIT$'; Img = '\\FACEIT AC\\FACEIT\.sys$' }
     @{ Svc = '^(AmdTools64|AMD Special Tools Driver)$'; Img = '^(\\SystemRoot|[a-z]:\\Windows)\\System32\\drivers\\AmdTools64\.sys$' }
     @{ Svc = '^cpuz\d+$'; Img = '\\cpuz\d+_x64\.sys$' }
+    @{ Svc = '^cpuz\d+$'; Img = '\\ProgramData\\CPUID Software\\sdk\\[A-Za-z0-9]+$' }
+    @{ Svc = '^HWiNFO_?\d*$'; Img = '\\Temp\\HWiNFO[A-Za-z0-9_]*\.sys$' }
 )
+# Chip makers whose RGB / sensor drivers ship inside a board vendor's program (ENE in MSI Mystic
+# Light, Nuvoton / ITE in ASUS and Gigabyte tools): legit only inside an installed hardware program.
+$HwComponentRx = '(?i)ENE TECHNOLOGY|Nuvoton|ITE Tech|Winbond|Realtek'
+# Hardware monitors (CPU-Z / HWMonitor and every app using the CPUID SDK, HWiNFO) load their driver
+# from ProgramData or Temp under a random or versioned name. Accepted only when the file is still there,
+# validly signed by the vendor (or attestation-signed by Microsoft with the vendor in the file's
+# version info) and sits exactly where that tool puts it. Anything else keeps its severity.
+$HwMonitorPathRx = '(?i)\\ProgramData\\CPUID Software\\sdk\\[A-Za-z0-9]+$|\\Temp\\HWiNFO[A-Za-z0-9_]*\.sys$'
+function Get-HwMonitorDriver([string]$Path) {
+    if ($Path -notmatch $HwMonitorPathRx) { return $null }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $sg = Get-Signer $Path
+    if ($sg.Status -ne 'Valid') { return $null }
+    $co = ''
+    try { $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path); $co = ("$($vi.CompanyName) $($vi.ProductName)").Trim() } catch { }
+    $vend = '(?i)CPUID|REALiX|Martin Malik|HWiNFO'
+    if ($sg.Signer -match $vend -or ($sg.Signer -match '(?i)^Microsoft Windows Hardware Compatibility Publisher$' -and $co -match $vend)) {
+        return ("Semnat valid de {0}{1}. CPU-Z, HWMonitor, HWiNFO si programele care folosesc SDK-ul CPUID (iCUE, NZXT CAM, utilitare de placa de baza) isi pun driverul aici, cu nume aleatoriu sau cu versiunea in nume." -f $sg.Signer, $(if ($co) { " ($co)" } else { '' }))
+    }
+    $null
+}
 function Test-LegitTempDriver([string]$Svc, [string]$Img) {
     foreach ($ld in $LegitTempDrivers) { if ($Svc -match "(?i)$($ld.Svc)" -and $Img -match "(?i)$($ld.Img)") { return $true } }
     $false
@@ -1142,11 +1165,16 @@ function Get-VulnDriverVerdict([string]$Path) {
     # an Uninstall entry whose InstallLocation contains the driver, or (Store apps such as MSI
     # Center, no InstallLocation) an installed program of that vendor whose name matches the folder.
     $owner = $null
-    if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx -and $inProgram) {
-        $vend = ([regex]::Match($sg.Signer, $HwVendorRx)).Value
-        $vendRx = '(?i)' + [regex]::Escape($vend) + $(if ($vend -match '(?i)Micro-Star') { '|\bMSI\b' } elseif ($vend -match '(?i)ASUSTeK') { '|\bASUS\b' } elseif ($vend -match '(?i)GIGA-BYTE') { '|Gigabyte' } else { '' })
+    $isComponent = $sg.Signer -match $HwComponentRx
+    if ($sg.Status -eq 'Valid' -and ($sg.Signer -match $HwVendorRx -or $isComponent) -and $inProgram) {
+        # a chip maker's driver (ENE...) belongs to whichever board vendor's program installed it
+        $vendRx = if ($isComponent) { $HwVendorRx + '|\bMSI\b|\bASUS\b' } else {
+            $vend = ([regex]::Match($sg.Signer, $HwVendorRx)).Value
+            '(?i)' + [regex]::Escape($vend) + $(if ($vend -match '(?i)Micro-Star') { '|\bMSI\b' } elseif ($vend -match '(?i)ASUSTeK') { '|\bASUS\b' } elseif ($vend -match '(?i)GIGA-BYTE') { '|Gigabyte' } else { '' })
+        }
         foreach ($ip in (Get-InstalledPrograms)) {
             if (-not ("$($ip.Publisher) $($ip.Name)" -match $vendRx)) { continue }
+            if ($isComponent -and -not $ip.Location) { continue }   # chip-maker drivers: only by real install folder
             if ($ip.Location -and $p.StartsWith($ip.Location + '\', [StringComparison]::OrdinalIgnoreCase)) { $owner = $ip.Name; break }
             if (-not $ip.Location) {
                 # Store app: its short name ("MSICenter") must appear in the driver path ("MSI\MSI Center\Lib")
@@ -1158,7 +1186,7 @@ function Get-VulnDriverVerdict([string]$Path) {
     if ($owner) { $r.Legit = $true; $r.Folder = "$($r.Folder), program instalat: $owner" }
     elseif ($sg.Status -ne 'Valid') { $r.Why = "Semnatura: $($sg.Status)." }
     elseif (-not $inProgram) { $r.Why = "Semnat de $($sg.Signer), dar NU e in folderul unui program instalat." }
-    elseif ($sg.Signer -notmatch $HwVendorRx) { $r.Why = "Semnat de $($sg.Signer) (nu e producator de hardware)." }
+    elseif ($sg.Signer -notmatch $HwVendorRx -and -not $isComponent) { $r.Why = "Semnat de $($sg.Signer) (nu e producator de hardware)." }
     else { $r.Why = "Semnat de $($sg.Signer), dar niciun program $($sg.Signer) instalat nu detine folderul $($r.Folder): driver adus separat (metoda BYOVD a cheat-urilor kernel)." }
     $r
 }
@@ -1184,7 +1212,7 @@ $FiveMGameStarts = New-Object System.Collections.Generic.List[datetime]   # GTAP
 $FiveMLogStarts = @()
 # Programs that legitimately run and then delete themselves, and developer tool folders
 $InstallerNames = '(?i)(setup|install|updat|uninst|redist|runtime|vc_?redist|app_package|dotnet|driver|bootstrap|squirrel)'
-$DevToolPaths = '(?i)\\(node_modules|\.cargo|\.rustup|go\\bin|\.bun|\.deno|\.npm|pnpm|\.turbo|scoop\\apps|ffmpeg[^\\]*)\\'
+$DevToolPaths = '(?i)\\(node_modules|\.cargo|\.rustup|go\\bin|\.bun|\.deno|\.npm|pnpm|\.turbo|scoop\\apps|ffmpeg[^\\]*|puppeteer|ms-playwright|chrome-win64|chrome-headless-shell-win64)\\'
 
 function Get-SessionRelation($Times) {
     if ($FiveMSessions.Count -eq 0 -or -not $Times) { return $null }
@@ -1729,8 +1757,13 @@ Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
             if ($kw) { $hit = $kw.Severity }
             $isDriver = $lowImg -match '\.sys'
             $cleanImg = $img -replace '^\\\?\?\\', ''
-            if (-not $hit -and $isDriver -and (Test-UserWritablePath $cleanImg)) { $hit = 'HIGH' }
             $legitTemp = Test-LegitTempDriver $svc $cleanImg
+            if (-not $hit -and $isDriver -and (Test-UserWritablePath $cleanImg)) {
+                $hm = Get-HwMonitorDriver $cleanImg
+                if ($hm) { Add-Finding LOW 'Kernel' "Driver de monitorizare hardware instalat: $svc" "$hm De verificat ce program il foloseste." $img $e.TimeCreated; continue }
+                # CPU-Z / HWiNFO remove their own driver when closed: gone + their exact name and place = normal
+                if (-not ($legitTemp -and -not (Test-Path -LiteralPath $cleanImg))) { $hit = 'HIGH' }
+            }
             if ($hit -eq 'MEDIUM' -and -not $kw) {
                 $vs = Get-VulnDriverVerdict $cleanImg
                 if ($vs.Legit) {
@@ -2932,6 +2965,8 @@ Invoke-Section 'Drivere kernel incarcate' {
         if ($kw) { Add-Finding $kw.Severity 'Kernel' "Driver suspect: $($d.Name)" "Potrivire '$($kw.Word)'." $path; continue }
         if (Test-UserWritablePath $path) {
             $UserDrv[$path.ToLowerInvariant()] = 1
+            $hm = Get-HwMonitorDriver $path
+            if ($hm) { Add-Finding LOW 'Kernel' "Driver de monitorizare hardware: $($d.Name)" "$hm De verificat ce program il foloseste." $path; continue }
             $sg = Get-Signer $path
             if ($sg.Status -eq 'Valid' -and $sg.Signer -match $HwVendorRx) {
                 Add-Finding LOW 'Kernel' "Driver de monitorizare hardware: $($d.Name)" "Semnat valid de $($sg.Signer). Programele de monitorizare (HWMonitor, iCUE, NZXT CAM, utilitare de placa de baza) incarca driverul CPUID/hardware cu nume aleatoriu din ProgramData. De verificat ce program il foloseste." $path
@@ -2954,7 +2989,10 @@ Invoke-Section 'Drivere kernel incarcate' {
         $img = (([string]$p.ImagePath) -replace '^\\\?\?\\', '') -replace '(?i)^\\SystemRoot', $env:SystemRoot -replace '(?i)^system32', "$env:SystemRoot\System32"
         if (Test-UserWritablePath $img) {
             if ($UserDrv.ContainsKey($img.ToLowerInvariant())) { return }   # already reported as a loaded driver
+            $hm = Get-HwMonitorDriver $img
+            if ($hm) { Add-Finding INFO 'Kernel' "Driver de monitorizare hardware inregistrat: $($_.PSChildName)" $hm $img; return }
             $exists = Test-Path -LiteralPath $img
+            if (-not $exists -and (Test-LegitTempDriver $_.PSChildName $img)) { return }
             $sev = if ($exists) { 'HIGH' } else { 'MEDIUM' }
             Add-Finding $sev 'Kernel' "Serviciu driver din folder de user: $($_.PSChildName)" ("Fisier exista: {0}" -f $exists) $img
         }
