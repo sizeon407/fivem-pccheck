@@ -1329,6 +1329,8 @@ function Convert-DevicePath([string]$Path) {
 #  outside a staff-led check, and an old or pre-made report cannot be passed off as this one.
 # ============================================================================
 $StaffPublicKey = 'RUNTMSAAAACM+qagmXyJ77Co9YnHLjwMkEP5bTlXOTg0WdN4RIEHcPb6J/p0eBHJb27awX12DnwOZymaorUHC1BKjLs8BwqE'
+# Keys cancelled by staff before they expire (8-hex key ID, as printed by New-SessionKey.ps1)
+$RevokedKeyIds = @('E2E5F03E')
 $SessionKeyId = $null; $SessionKeyExpires = $null
 function Test-SessionKey([string]$Token) {
     if ([string]::IsNullOrWhiteSpace($Token)) { return 'lipsa' }
@@ -1343,6 +1345,8 @@ function Test-SessionKey([string]$Token) {
         $ec = New-Object System.Security.Cryptography.ECDsaCng($pk)
         $ec.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
         if (-not $ec.VerifyData($payload, $sig)) { return 'semnatura invalida (cheie falsa sau modificata)' }
+        $kid = -join ($payload[0..3] | ForEach-Object { $_.ToString('X2') })
+        if ($RevokedKeyIds -contains $kid) { return "anulata de staff (ID $kid)" }
         $eb = [byte[]]$payload[4..7]; [Array]::Reverse($eb)
         $exp = [DateTimeOffset]::FromUnixTimeSeconds([BitConverter]::ToUInt32($eb, 0)).LocalDateTime
         $now = Get-Date
