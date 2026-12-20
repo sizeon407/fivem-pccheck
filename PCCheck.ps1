@@ -1331,15 +1331,20 @@ function Convert-DevicePath([string]$Path) {
 $StaffPublicKey = 'RUNTMSAAAACM+qagmXyJ77Co9YnHLjwMkEP5bTlXOTg0WdN4RIEHcPb6J/p0eBHJb27awX12DnwOZymaorUHC1BKjLs8BwqE'
 # Keys cancelled by staff before they expire (8-hex key ID, as printed by New-SessionKey.ps1)
 $RevokedKeyIds = @('E2E5F03E')
-$SessionKeyId = $null; $SessionKeyExpires = $null
+$SessionKeyId = $null; $SessionKeyExpires = $null; $SessionDiscord = ''
 function Test-SessionKey([string]$Token) {
     if ([string]::IsNullOrWhiteSpace($Token)) { return 'lipsa' }
     try {
         $b64 = $Token.Trim().Replace('-', '+').Replace('_', '/')
         while ($b64.Length % 4) { $b64 += '=' }
         $raw = [Convert]::FromBase64String($b64)
-        if ($raw.Length -ne 72) { return 'format gresit' }
-        $payload = [byte[]]$raw[0..7]; $sig = [byte[]]$raw[8..71]
+        # 72 bytes = ID(4) + expiry(4) + signature(64); longer = + name length(1) + Discord name, all signed
+        $plen = 8
+        if ($raw.Length -ne 72) {
+            if ($raw.Length -lt 75 -or $raw.Length -ne 73 + [int]$raw[8]) { return 'format gresit' }
+            $plen = 9 + [int]$raw[8]
+        }
+        $payload = [byte[]]$raw[0..($plen - 1)]; $sig = [byte[]]$raw[$plen..($raw.Length - 1)]
         Add-Type -AssemblyName System.Core
         $pk = [System.Security.Cryptography.CngKey]::Import([Convert]::FromBase64String($StaffPublicKey), [System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
         $ec = New-Object System.Security.Cryptography.ECDsaCng($pk)
@@ -1354,6 +1359,11 @@ function Test-SessionKey([string]$Token) {
         if ($exp -gt $now.AddMinutes(62)) { return 'valabilitate prea lunga (ceasul PC-ului e gresit?)' }
         $script:SessionKeyId = -join ($payload[0..3] | ForEach-Object { $_.ToString('X2') })
         $script:SessionKeyExpires = $exp
+        if ($plen -gt 8) {
+            $dn = [Text.Encoding]::ASCII.GetString($payload, 9, $plen - 9)
+            if ($dn -notmatch '^[a-z0-9._]{2,32}$') { return 'format gresit' }
+            $script:SessionDiscord = $dn
+        }
         return 'ok'
     } catch { return 'format gresit' }
 }
@@ -1395,7 +1405,7 @@ $ConsoleMode = [ReignPcCheck.Native]::DisableQuickEdit()
 Clear-Host
 Write-Host ''
 Write-Host '  =====================================================' -ForegroundColor DarkCyan
-Write-Host "   FiveM PC CHECK  v$ScriptVersion   |   ID verificare: $CheckId" -ForegroundColor White
+Write-Host "   FiveM PC CHECK  v$ScriptVersion   |   ID verificare: $CheckId$(if ($SessionDiscord) { "   |   Discord: $SessionDiscord" })" -ForegroundColor White
 Write-Host '  =====================================================' -ForegroundColor DarkCyan
 Write-Host ''
 Write-Host '  Ce verifica (DOAR citire, nimic nu este modificat):' -ForegroundColor Gray
@@ -3448,14 +3458,14 @@ $content = [ordered]@{
     findings = @($sorted | ForEach-Object { [ordered]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title; detail = $_.Detail; evidence = $_.Evidence; when = $_.When } })
     sections = $SectionLog.ToArray()
     notes = @($Notes | ForEach-Object { Hide-Personal $_ })
-    session = [ordered]@{ keyId = $SessionKeyId; keyExpires = $(if ($SessionKeyExpires) { $SessionKeyExpires.ToString('yyyy-MM-dd HH:mm') } else { '' }) }
+    session = [ordered]@{ keyId = $SessionKeyId; discord = $SessionDiscord;keyExpires = $(if ($SessionKeyExpires) { $SessionKeyExpires.ToString('yyyy-MM-dd HH:mm') } else { '' }) }
 }
 $contentJson = (ConvertTo-Json -InputObject $content -Depth 6 -Compress).Replace('</', '<\/')
 $sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($contentJson))
 $sealHex = (-join ($sha | ForEach-Object { $_.ToString('X2') })).Substring(0, 16)
 $seal = '{0}-{1}-{2}-{3}' -f $sealHex.Substring(0, 4), $sealHex.Substring(4, 4), $sealHex.Substring(8, 4), $sealHex.Substring(12, 4)
 $meta = [ordered]@{
-    id = $CheckId; version = $ScriptVersion; seal = $seal; scriptHash = $ScriptHash; keyId = $SessionKeyId
+    id = $CheckId; version = $ScriptVersion; seal = $seal; scriptHash = $ScriptHash; keyId = $SessionKeyId; discord = $SessionDiscord
     started = $CheckStart.ToString('yyyy-MM-dd HH:mm:ss'); durationSec = [int]$duration.TotalSeconds; lookbackDays = $LookbackDays
     os = $(if ($osInfo) { "$($osInfo.Caption) ($($osInfo.BuildNumber))" } else { 'Windows' })
     admin = $isAdmin; fivemRunning = ($FiveMPids.Count -gt 0)
@@ -3666,7 +3676,7 @@ function refLink(id){return el("a",{cls:"ref",href:"#"+id,text:id,"data-ref":id}
 
 /* meta */
 var meta=document.getElementById("meta");
-[["ID",M.id],["Data",M.started],["Durata",M.durationSec+" s"],["Perioada",M.lookbackDays+" zile"],["Versiune",M.version],["Script",String(M.scriptHash||"").substr(0,12)]].forEach(function(p){meta.appendChild(el("div",null,[el("dt",{text:p[0]}),el("dd",{text:p[1]})]));});
+[["ID",M.id]].concat(M.discord?[["Discord",M.discord]]:[]).concat([["Data",M.started],["Durata",M.durationSec+" s"],["Perioada",M.lookbackDays+" zile"],["Versiune",M.version],["Script",String(M.scriptHash||"").substr(0,12)]]).forEach(function(p){meta.appendChild(el("div",null,[el("dt",{text:p[0]}),el("dd",{text:p[1]})]));});
 
 /* 01 conclusion */
 var A=C.assessment,V=C.validity;
