@@ -1205,6 +1205,7 @@ $ExecTraces = @{}
 $UsnDeleted = @{}   # lower-case file name -> deletion time (from the NTFS journal)
 $UsnDeletedPath = @{}   # lower-case file name -> full path of the deleted file (folder resolved from the journal)
 $UsnDelList = New-Object System.Collections.Generic.List[object]   # every deletion: Name, Path, When (bursts = self-destruct clean-up)
+$ShellLaunched = New-Object System.Collections.Generic.List[object]   # files touched by cmd / PowerShell / script hosts (their Prefetch file list)
 
 # FiveM play sessions (Start/End/Source), from CitizenFX logs + the running game.
 # Every timed execution is placed against them: before / during / after playing.
@@ -2359,6 +2360,16 @@ Invoke-Section 'Prefetch (executii, fisiere incarcate, prefetch golit)' {
         Add-ExecTrace $realPath 'Prefetch' $last
         # every one of the last 8 run times: needed to place runs against FiveM sessions
         foreach ($rt in $pi.RunTimes) { if ($rt -gt 0) { Add-ExecTrace $realPath 'Prefetch' ([DateTime]::FromFileTime($rt)) } }
+        # cmd / PowerShell / script hosts: their .pf file list keeps the scripts and programs they
+        # touched, also when the program was started from a console (no Explorer trace at all)
+        if ($pi.ExeName -match '(?i)^(CMD|POWERSHELL|PWSH|CONHOST|WSCRIPT|CSCRIPT|MSHTA|OPENCONSOLE|WINDOWSTERMINAL)\.EXE$') {
+            foreach ($lf in $pi.Files) {
+                if ($lf -notmatch '(?i)\.(exe|bat|cmd|ps1|vbs|js|ahk|dll|sys)$') { continue }
+                $lp = Convert-DevicePath $lf
+                if ($lp -match '^[A-Za-z]:\\' -and -not (Test-UserWritablePath $lp)) { continue }
+                $ShellLaunched.Add([pscustomobject]@{ Host = $pi.ExeName.ToLowerInvariant(); Path = $lp; Last = $last; Runs = @($pi.RunTimes | Where-Object { $_ -gt 0 } | ForEach-Object { [DateTime]::FromFileTime($_) }) })
+            }
+        }
         if ($pi.ExeName -match '(?i)^FIVEM_.*GTAPROCESS\.EXE$') { foreach ($rt in $pi.RunTimes) { if ($rt -gt 0) { $FiveMGameStarts.Add([DateTime]::FromFileTime($rt)) } } }
         # Files loaded by ANY process: a cheat DLL/driver name shows up here even after deletion
         foreach ($lf in $pi.Files) {
@@ -2835,6 +2846,211 @@ Invoke-Section 'Code Integrity / Smart App Control (programe si injectari blocat
 #  10b. CORRELATION - one finding per program, with every source that saw it
 # ============================================================================
 # ============================================================================
+#  PROGRAMS STARTED FROM CMD / POWERSHELL, AND AS ADMINISTRATOR
+#  A loader started from an admin cmd leaves no Explorer trace (UserAssist, PCA and
+#  RunMRU only see "cmd"). What remains: the files cmd / PowerShell touched (their
+#  Prefetch file list), the UAC prompt (consent.exe) right next to the run, "always run
+#  as administrator" flags, Defender's own log (MPLog, kept for weeks and not touched
+#  by Prefetch cleaners), process auditing when it is on, and the .bat files themselves.
+# ============================================================================
+Invoke-Section 'Programe pornite din cmd / PowerShell si ca administrator' {
+    $st = @{ shell = 0; elev = 0; layers = 0; mplog = 0; mpFiles = 0; audit = 'oprit (implicit in Windows)'; adminShell = 0; scripts = 0 }
+    $nRep = 0
+    $shellRx = '(?i)^(cmd|powershell|pwsh|windowsterminal|wt|openconsole)\.exe$'
+    $badCmdRx = '(?i)\bsc(\.exe)?\s+(create|start|config)\b|kdmapper|\bdrvmap|\.sys\b|bcdedit|fsutil\s+usn|wevtutil\s+(cl|clear-log|sl)|Clear-EventLog|\bdel\b[^\r\n]*\.(exe|dll|sys|pf)\b|Remove-Item[^\r\n]*\.(exe|dll|sys|pf)\b|\\Prefetch|reg(\.exe)?\s+(add|delete)[^\r\n]*(bam|AppCompat|UserAssist|Prefetch|Sysmon)|attrib\s+\+[sh]|cipher\s+/w|vssadmin|Add-MpPreference|Set-MpPreference|-enc(odedcommand)?\s|certutil[^\r\n]*-urlcache|bitsadmin|taskkill[^\r\n]*(MsMpEng|Sysmon|EventLog)|net\s+stop|sdelete'
+    $ownRx = '(?i)pccheck|promoter\.onyxrp\.ro'
+    function Test-Elevated([datetime]$When, $Consent) { foreach ($c in $Consent) { $d = ($When - $c).TotalSeconds; if ($d -ge -15 -and $d -le 45) { return $c } }; $null }
+
+    # ---- 1. Defender support log (MPLog): processes that made Defender scan, with time; files
+    #         sent to the cloud for a verdict (new, unknown executables). Survives Prefetch cleaning.
+    $mpDir = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Support'
+    $mpLogs = @(); $mpReadable = $false
+    try { $mpLogs = @(Get-ChildItem -LiteralPath $mpDir -Filter 'MPLog-*.log' -File -Force -ErrorAction Stop); $mpReadable = $true } catch { $Notes.Add('Logul intern Defender (MPLog) nu poate fi citit (necesita Administrator).') }
+    $st.mpFiles = $mpLogs.Count
+    $mpQueried = @{}
+    foreach ($lf in @($mpLogs | Where-Object { $_.LastWriteTime -ge $Since })) {
+        $text = $null
+        try { $fs = [IO.File]::Open($lf.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader($fs, $true); $text = $sr.ReadToEnd(); $sr.Close() } catch { continue }
+        foreach ($m in [regex]::Matches($text, '(?im)^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})[^\r\n]*?(ProcessImageName:\s*|SDN:Issuing SDN query for\s+)([^,\r\n()]+?\.(exe|dll|sys|bat|cmd|ps1|scr))\b')) {
+            $when = $null
+            try { $when = [datetime]::ParseExact($m.Groups[1].Value, 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal) } catch { }
+            if (-not $when -or $when -lt $Since) { continue }
+            $path = Convert-DevicePath $m.Groups[3].Value.Trim()
+            $st.mplog++
+            if ($m.Groups[2].Value -like 'ProcessImageName*') { Add-ExecTrace $path 'MPLog' $when.AddSeconds(-$when.Second) }
+            else {
+                $k = $path.ToLowerInvariant()
+                if (-not $mpQueried.ContainsKey($k) -or $mpQueried[$k] -lt $when) { $mpQueried[$k] = $when }
+            }
+        }
+    }
+    # a file Defender sent to the cloud = a new executable nobody had; deleted since and near a session
+    foreach ($k in @($mpQueried.Keys)) {
+        if ($nRep -ge 25) { break }
+        $w = $mpQueried[$k]
+        if ($k -notmatch '^[a-z]:\\' -or -not (Test-UserWritablePath $k) -or $k -match $DevToolPaths) { continue }
+        $leaf = Split-Path $k -Leaf
+        $kw = Find-Keyword $leaf
+        if ($kw) { Add-Finding $kw.Severity 'Executie' "Defender a analizat un fisier suspect: $leaf" "Potrivire '$($kw.Word)' ($($kw.Kind)). Logul intern Defender (MPLog) pastreaza fisierul si ora, chiar daca Prefetch si fisierul au fost sterse." $k $w; $nRep++; continue }
+        if ((Test-Path -LiteralPath $k) -or $leaf -match $InstallerNames -or $k -notmatch '(?i)\.(exe|dll|sys)$') { continue }
+        $rel = Get-SessionRelation @($w)
+        if (-not $rel) { continue }
+        Add-Finding MEDIUM 'Executie' "Executabil nou, apoi sters: $leaf" ("Defender l-a trimis la verificare in cloud (fisier pe care nu-l mai vazuse nimeni) la {0:yyyy-MM-dd HH:mm}, {1}; fisierul nu mai exista." -f $w, $rel.Text) $k $w
+        $nRep++
+    }
+    try {
+        $mpOn = (Get-MpComputerStatus -ErrorAction Stop).AMServiceEnabled
+        if ($mpOn -and $mpReadable -and $mpLogs.Count -eq 0) { Add-Finding MEDIUM 'Anti-forensic' 'Logurile interne Defender (MPLog) lipsesc' 'Defender ruleaza, dar folderul Support nu are niciun MPLog: au fost sterse (Defender le recreeaza la pornire).' $mpDir }
+    } catch { }
+
+    # ---- 2. Files that cmd / PowerShell touched (their Prefetch file list)
+    $seenSh = @{}
+    foreach ($s in $ShellLaunched) {
+        $k = $s.Path.ToLowerInvariant()
+        if ($seenSh.ContainsKey($k) -or $k -match $ownRx -or $k -match $DevToolPaths) { continue }
+        $seenSh[$k] = $s; $st.shell++
+        Add-ExecTrace $s.Path "Prefetch $($s.Host -replace '\.exe$', '')" $null
+    }
+    foreach ($s in $seenSh.Values) {
+        if ($nRep -ge 40) { break }
+        $leaf = Split-Path $s.Path -Leaf
+        $isScript = $leaf -match '(?i)\.(bat|cmd|ps1|vbs|js|ahk)$'
+        $exists = $s.Path -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $s.Path -PathType Leaf)
+        $del = $UsnDeleted[$leaf.ToLowerInvariant()]
+        $rel = Get-SessionRelation $s.Runs
+        $kw = Find-Keyword $s.Path
+        $hostName = $s.Host -replace '\.exe$', ''
+        $whyBase = "Prefetch-ul lui $hostName contine fisierul: a fost pornit sau citit dintr-o consola $hostName (ultima rulare $hostName {0:yyyy-MM-dd HH:mm})." -f $s.Last
+        if ($kw) { Add-Finding $kw.Severity 'Executie' "Pornit din $($hostName): $leaf" "$whyBase Potrivire '$($kw.Word)' ($($kw.Kind))." $s.Path $s.Last; $nRep++; continue }
+        if ($isScript) {
+            # what the script does: only lines with driver loading, trace wiping, Defender changes
+            if ($exists) {
+                $hits = @()
+                try { $hits = @(Get-Content -LiteralPath $s.Path -TotalCount 3000 -ErrorAction Stop | Where-Object { $_ -match $badCmdRx -and $_ -notmatch $ownRx } | Select-Object -First 8) } catch { }
+                if ($hits.Count) {
+                    $st.scripts++
+                    $drv = @($hits | Where-Object { $_ -match '(?i)kdmapper|drvmap|\bsc(\.exe)?\s+(create|start)|\.sys\b' }).Count -gt 0
+                    Add-Finding $(if ($drv -or $rel) { 'HIGH' } else { 'MEDIUM' }) $(if ($drv) { 'Kernel' } else { 'Anti-forensic' }) "Script rulat din $($hostName): $leaf" "$whyBase Contine comenzi de $(if ($drv) { 'incarcare de driver (asa se pornesc cheat-urile kernel)' } else { 'stergere de urme / modificare Defender' }); sunt afisate doar acele linii.$(if ($rel) { " $($rel.Text)." })" ("$($s.Path)`n" + ($hits -join "`n")) $s.Last
+                    $nRep++
+                }
+            } elseif ($del -or $rel) {
+                Add-Finding $(if ($rel) { 'HIGH' } else { 'MEDIUM' }) 'Executie' "Script rulat din $hostName, apoi sters: $leaf" ("$whyBase Scriptul nu mai exista{0}.{1}" -f $(if ($del) { ' (sters la {0:yyyy-MM-dd HH:mm})' -f $del } else { '' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $s.Path $(if ($del) { $del } else { $s.Last })
+                $nRep++
+            }
+            continue
+        }
+        if ($leaf -match $InstallerNames) { continue }
+        if (-not $exists) {
+            if (-not ($del -or $rel -or $s.Path -notmatch '^[A-Za-z]:\\')) { continue }
+            Add-Finding $(if ($rel) { 'HIGH' } else { 'MEDIUM' }) 'Executie' "Program pornit din $hostName, apoi sters: $leaf" ("$whyBase Fisierul nu mai exista{0}.{1}" -f $(if ($del) { ' (sters la {0:yyyy-MM-dd HH:mm})' -f $del } elseif ($s.Path -notmatch '^[A-Za-z]:\\') { ' (era pe o unitate care nu mai e conectata)' } else { '' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $s.Path $(if ($del) { $del } else { $s.Last })
+            $nRep++
+        } elseif ($rel -and $leaf -match '(?i)\.(exe|sys)$') {
+            $sg = Get-Signer $s.Path
+            if ($sg.Status -ne 'Valid') { Add-Finding MEDIUM 'Executie' "Program nesemnat pornit din $($hostName): $leaf" "$whyBase Semnatura: $($sg.Status). $($rel.Text)." $s.Path $s.Last; $nRep++ }
+        }
+    }
+
+    # ---- 3. Run as administrator: every UAC prompt runs consent.exe (Prefetch keeps its last 8 runs)
+    $consent = @(); foreach ($tr in $ExecTraces.Values) { if ($tr.Name -match '(?i)^consent\.exe$') { $consent += @($tr.Times) } }
+    $consent = @($consent | Sort-Object -Unique)
+    if ($consent.Count) {
+        foreach ($tr in @($ExecTraces.Values)) {
+            if ($nRep -ge 55) { break }
+            if (-not $tr.Times.Count) { continue }
+            $isShell = $tr.Name -match $shellRx
+            $userPath = $tr.Path -and (Test-UserWritablePath $tr.Path) -and $tr.Path -notmatch $DevToolPaths -and -not (Test-GamePath $tr.Path)
+            if (-not $isShell -and -not $userPath -and -not $tr.OffVolume) { continue }
+            foreach ($tm in @($tr.Times | Sort-Object -Unique)) {
+                $c = Test-Elevated $tm $consent
+                if (-not $c) { continue }
+                if ($isShell) {
+                    # admin console: what ran from user folders in the next 30 minutes
+                    $st.adminShell++
+                    $after = @($ExecTraces.Values | Where-Object { $_.Name -notmatch $shellRx -and (($_.Path -and (Test-UserWritablePath $_.Path) -and $_.Path -notmatch $DevToolPaths) -or $_.OffVolume) -and $_.Name -notmatch $InstallerNames -and @($_.Times | Where-Object { ($_ - $tm).TotalSeconds -ge 0 -and ($_ - $tm).TotalMinutes -le 30 }).Count })
+                    $after = @($after | Where-Object { -not $_.Path -or -not (Test-Path -LiteralPath $_.Path) -or (Get-Signer $_.Path).Status -ne 'Valid' -or $seenSh.ContainsKey($_.Path.ToLowerInvariant()) })
+                    $rel = Get-SessionRelation (@($tm) + @($after | ForEach-Object { $_.Times }))
+                    if ($after.Count -eq 0 -and -not $rel) { continue }
+                    $gone = @($after | Where-Object { -not $_.Path -or -not (Test-Path -LiteralPath $_.Path) })
+                    $sev = if ($gone.Count -and $rel) { 'HIGH' } elseif ($after.Count) { 'MEDIUM' } else { 'LOW' }
+                    $list = @($after | Select-Object -First 8 | ForEach-Object { '{0}{1}{2}' -f $(if ($_.Path) { $_.Path } else { $_.Name }), $(if ($_.Path -and (Test-Path -LiteralPath $_.Path)) { '' } else { ' [STERS]' }), $(if ($_.Path -and $seenSh.ContainsKey($_.Path.ToLowerInvariant())) { ' [atins de consola]' } else { '' }) })
+                    Add-Finding $sev 'Executie' "$($tr.Name) deschis ca administrator" ("Promptul UAC (consent.exe) a rulat la {0:yyyy-MM-dd HH:mm:ss}, odata cu {1}: consola a primit drepturi de administrator. {2}{3}" -f $c, $tr.Name, $(if ($after.Count) { "In urmatoarele 30 de minute au rulat din folderele userului $($after.Count) programe nesemnate sau sterse." } else { 'Nu s-a gasit ce a rulat din ea.' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $(if ($list.Count) { $list -join "`n" } else { "$($tr.Path)" }) $tm
+                    $nRep++
+                } else {
+                    if ($tr.Name -match $InstallerNames) { break }
+                    $exists = $tr.Path -and (Test-Path -LiteralPath $tr.Path)
+                    $sg = if ($exists) { Get-Signer $tr.Path } else { $null }
+                    if ($sg -and $sg.Status -eq 'Valid') { break }
+                    $st.elev++
+                    $rel = Get-SessionRelation @($tm)
+                    Add-Finding $(if ($rel -and -not $exists) { 'HIGH' } elseif ($rel -or -not $exists) { 'MEDIUM' } else { 'LOW' }) 'Executie' "Program nesemnat rulat ca administrator: $($tr.Name)" ("Promptul UAC a fost acceptat la {0:yyyy-MM-dd HH:mm:ss}, chiar cand a pornit programul ({1:HH:mm:ss}). Loaderele cer administrator ca sa incarce driverul sau sa scrie in joc. {2}{3}" -f $c, $tm, $(if ($exists) { "Semnatura: $($sg.Status)." } else { 'Fisierul NU mai exista.' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $(if ($tr.Path) { $(if ($tr.Sha1) { "$($tr.Path) | sha1=$($tr.Sha1)" } else { $tr.Path }) } else { $tr.Name }) $tm
+                    $nRep++
+                }
+                break
+            }
+        }
+    }
+
+    # ---- 4. "Always run this program as an administrator" (Compatibility tab / registry)
+    foreach ($root in 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers', 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers') {
+        $lay = Get-ItemProperty -LiteralPath $root -ErrorAction SilentlyContinue
+        if (-not $lay) { continue }
+        foreach ($pr in $lay.PSObject.Properties) {
+            if ($pr.Name -notmatch '^[A-Za-z]:\\' -or "$($pr.Value)" -notmatch '(?i)RUNASADMIN') { continue }
+            Add-ExecTrace $pr.Name 'AppCompat Layers'
+            if (-not (Test-UserWritablePath $pr.Name) -or $pr.Name -match $DevToolPaths -or (Test-GamePath $pr.Name)) { continue }
+            $st.layers++
+            $leaf = Split-Path $pr.Name -Leaf
+            $exists = Test-Path -LiteralPath $pr.Name
+            $sg = if ($exists) { Get-Signer $pr.Name } else { $null }
+            if ($sg -and $sg.Status -eq 'Valid' -and (Test-TrustedSigner $sg)) { continue }
+            $kw = Find-Keyword $pr.Name
+            Add-Finding $(if ($kw) { $kw.Severity } elseif (-not $exists) { 'MEDIUM' } else { 'LOW' }) 'Executie' "Setat sa porneasca mereu ca administrator: $leaf" ("Programul are bifat 'Run as administrator' permanent. {0}{1}" -f $(if ($exists) { "Semnatura: $($sg.Status)." } else { 'Fisierul NU mai exista: setarea a ramas in registry dupa stergere.' }), $(if ($kw) { " Potrivire '$($kw.Word)' ($($kw.Kind))." } else { '' })) "$($pr.Name) = $($pr.Value)"
+        }
+    }
+
+    # ---- 5. Process auditing (Security 4688), when on: process, parent, elevation, command line
+    try {
+        $aud = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since } -MaxEvents 30000 -ErrorAction Stop)
+        $st.audit = "activ, $($aud.Count) procese"
+        $nAud = 0
+        foreach ($e in $aud) {
+            $x = [xml]$e.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = [string]$n.'#text' }
+            $img = $d['NewProcessName']; $par = $d['ParentProcessName']; $cl = $d['CommandLine']
+            if ($img -and (Test-UserWritablePath $img)) { Add-ExecTrace $img 'Audit 4688' $e.TimeCreated }
+            if ($nAud -ge 15) { continue }
+            $admin = $d['TokenElevationType'] -match '1937' -or $d['MandatoryLabel'] -match 'S-1-16-12288'
+            if ($cl -and $cl -match $badCmdRx -and $cl -notmatch $ownRx) {
+                Add-Finding $(if ($cl -match '(?i)kdmapper|drvmap|\bsc(\.exe)?\s+(create|start)') { 'HIGH' } else { 'MEDIUM' }) 'Anti-forensic' "Comanda suspecta (audit procese): $(Split-Path $img -Leaf)" ("Pornita din {0}{1}. Linia de comanda contine incarcare de driver sau stergere de urme." -f $(if ($par) { Split-Path $par -Leaf } else { '?' }), $(if ($admin) { ', ca administrator' } else { '' })) $cl $e.TimeCreated
+                $nAud++
+            } elseif ($par -and (Split-Path $par -Leaf) -match $shellRx -and $img -and (Test-UserWritablePath $img) -and $img -notmatch $DevToolPaths -and $img -notmatch $InstallerNames) {
+                $ex = Test-Path -LiteralPath $img
+                $rel = Get-SessionRelation @($e.TimeCreated)
+                if ($ex -and (Get-Signer $img).Status -eq 'Valid' -and -not $rel) { continue }
+                Add-Finding $(if ($rel -and ($admin -or -not $ex)) { 'HIGH' } else { 'MEDIUM' }) 'Executie' "Pornit din $(Split-Path $par -Leaf)$(if ($admin) { ' ca administrator' }): $(Split-Path $img -Leaf)" ("Auditul de procese Windows a inregistrat pornirea, cu parintele si drepturile. {0}{1}" -f $(if ($ex) { 'Fisierul exista, nesemnat.' } else { 'Fisierul NU mai exista.' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $(if ($cl -and $cl -notmatch $ownRx) { $cl } else { $img }) $e.TimeCreated
+                $nAud++
+            }
+        }
+    } catch { $st.audit = if ($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { 'oprit (implicit in Windows), niciun eveniment' } else { 'nu a putut fi citit' } }
+
+    # ---- 6. Win+R history: only commands that point at programs in user folders or wipe traces
+    $mru = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU' -ErrorAction SilentlyContinue
+    if ($mru) {
+        foreach ($pr in $mru.PSObject.Properties) {
+            if ($pr.Name -notmatch '^[a-z]$') { continue }
+            $cmdText = ("$($pr.Value)" -replace '\\1$', '').Trim()
+            if ($cmdText -match $ownRx) { continue }
+            $exe = if ($cmdText -match '(?i)([a-z]:\\[^"<>|]+?\.(exe|bat|cmd|ps1|vbs))') { $Matches[1] } else { $null }
+            if ($exe) { Add-ExecTrace $exe 'RunMRU' }
+            $kw = Find-Keyword $cmdText
+            if ($kw -or $cmdText -match $badCmdRx -or ($exe -and (Test-UserWritablePath $exe) -and -not (Test-Path -LiteralPath $exe))) {
+                Add-Finding $(if ($kw) { $kw.Severity } else { 'MEDIUM' }) 'Executie' 'Comanda din Win+R (istoric Run)' ("Comanda tastata in Win+R{0}." -f $(if ($kw) { ", potrivire '$($kw.Word)' ($($kw.Kind))" } elseif ($exe -and -not (Test-Path -LiteralPath $exe)) { '; programul nu mai exista' } else { '; contine comenzi de stergere urme / driver' })) $cmdText
+            }
+        }
+    }
+    Add-Finding INFO 'Executie' 'Programe pornite din consola / ca administrator analizate' ("Fisiere atinse de cmd/PowerShell (Prefetch): {0}. Console deschise ca administrator gasite: {1}. Programe nesemnate rulate cu prompt UAC: {2}. Setate 'mereu ca administrator': {3}. Scripturi cu comenzi suspecte: {4}. Log Defender (MPLog): {5} fisiere, {6} intrari in perioada. Audit procese (4688): {7}." -f $st.shell, $st.adminShell, $st.elev, $st.layers, $st.scripts, $st.mpFiles, $st.mplog, $st.audit)
+}
+
+# ============================================================================
 #  SELF-DESTRUCT AND DISABLED LOGGING - a cheat's "destruct" unloads it, deletes
 #  its files (often through "cmd /c ping ... & del"), and wipes what it can:
 #  Prefetch, logs, Sysmon. What it cannot wipe: the helper processes it used,
@@ -3031,7 +3247,7 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
         }
     }
     # Sources that carry an execution time inside the analysed period
-    $timedSources = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    $timedSources = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM', 'MPLog', 'Audit 4688')
     $stats = @{ total = $ExecTraces.Count; reported = 0; hashed = 0; ctx = 0 }
     foreach ($t in $ExecTraces.Values) {
         $src = (@($t.Sources) | Sort-Object) -join ', '
@@ -3309,7 +3525,7 @@ Invoke-Section 'Tehnici de ascundere (cod din memorie, DLL sideloading, spoofere
 #  Only model names and times; no serial numbers.
 # ============================================================================
 Invoke-Section 'Stick-uri USB si drive-uri externe' {
-    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM', 'MPLog', 'Audit 4688')
     # 1. Drive letters of internal disks right now; anything else in a program path was external
     $internal = @{}; $external = @{}
     try {
@@ -3418,7 +3634,7 @@ Invoke-Section 'Stick-uri USB si drive-uri externe' {
 # ============================================================================
 $HashInventory = New-Object System.Collections.Generic.List[object]
 Invoke-Section 'Amprente SHA1 (programe nesemnate rulate)' {
-    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM', 'MPLog', 'Audit 4688')
     $seen = @{}
     foreach ($t in @($ExecTraces.Values | Sort-Object { if ($_.Last) { $_.Last } else { [datetime]::MinValue } } -Descending)) {
         if ($HashInventory.Count -ge 150) { break }
