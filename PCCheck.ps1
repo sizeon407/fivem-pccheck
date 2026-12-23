@@ -1257,12 +1257,15 @@ function Add-ExecTrace([string]$Path, [string]$Source, $When = $null) {
     $p = (Convert-DevicePath $Path.Trim().Trim('"')) -replace '^\\\\\?\\', ''
     if ($p -notmatch '(?i)\.(exe|dll|sys|bat|cmd|ps1|ahk|vbs|scr|com)$') { return }
     $hasPath = $p -match '^[A-Za-z]:\\'
+    # a volume that is not attached any more (stick, external disk): no drive letter to convert to
+    $offVol = if (-not $hasPath -and $p -match '(?i)^\\(VOLUME\{[^}]+\}|Device\\HarddiskVolume\d+)\\') { $Matches[1] } else { '' }
     $name = if ($p.Contains('\')) { Split-Path $p -Leaf } else { $p }
     $key = if ($hasPath) { $p.ToLowerInvariant() } else { 'name:' + $name.ToLowerInvariant() }
     if (-not $ExecTraces.ContainsKey($key)) {
-        $ExecTraces[$key] = [pscustomobject]@{ Path = $(if ($hasPath) { $p } else { '' }); Name = $name; Sources = (New-Object System.Collections.Generic.HashSet[string]); Last = $null; Times = (New-Object System.Collections.Generic.List[datetime]); Sha1 = ''; FirstSeen = $null; NetSent = [long]0; NetRecv = [long]0 }
+        $ExecTraces[$key] = [pscustomobject]@{ Path = $(if ($hasPath) { $p } else { '' }); Name = $name; Sources = (New-Object System.Collections.Generic.HashSet[string]); Last = $null; Times = (New-Object System.Collections.Generic.List[datetime]); Sha1 = ''; FirstSeen = $null; NetSent = [long]0; NetRecv = [long]0; OffVolume = ''; OffPath = '' }
     }
     $t = $ExecTraces[$key]
+    if ($offVol) { $t.OffVolume = $offVol; $t.OffPath = $p }
     [void]$t.Sources.Add($Source)
     if ($When -is [datetime]) { if (-not $t.Times.Contains($When)) { $t.Times.Add($When) }; if ($null -eq $t.Last -or $When -gt $t.Last) { $t.Last = $When } }
     $script:LastTrace = $t
@@ -1504,6 +1507,58 @@ if ($startSent -eq 'anulata') {
 if ($startSent -eq 'ok') { Write-Host '  Staff-ul a fost anuntat ca verificarea a pornit.' -ForegroundColor DarkGray }
 elseif ($startSent -ne 'oprit') { Write-Host "  Anuntul catre staff nu a putut fi trimis: $startSent. Verificarea continua." -ForegroundColor DarkYellow }
 Write-Host ''
+
+# Optional list of known cheat hashes (SHA1 or SHA256, one per line, "hash name"),
+# from a local file or an https URL given by the staff. Only DOWNLOADED, nothing is sent.
+$KnownHashes = @{}
+$LegitHashes = @{}     # sha1 -> name: files staff checked and marked legit on the staff page
+$HashStats = @{ legit = 0 }   # hashtable: counted from inside sections (child scopes)
+# default: the official list next to the official script
+if (-not $HashList) { $HashList = 'https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/hashes.txt' }
+if ($HashList) {
+    try {
+        $raw = if ($HashList -match '^https://') { (Invoke-WebRequest -Uri $HashList -UseBasicParsing -TimeoutSec 20).Content } else { [IO.File]::ReadAllText($HashList) }
+        foreach ($line in ($raw -split "`r?`n")) {
+            if ($line -match '^\s*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\b\s*(.*)$') { $KnownHashes[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
+        }
+        Add-Finding INFO 'Sistem' 'Lista de hash-uri incarcata' "$($KnownHashes.Count) hash-uri de cheat-uri cunoscute."
+    } catch { $Notes.Add("Lista de hash-uri nu a putut fi incarcata: $($_.Exception.Message)") }
+}
+# Staff verdicts from the staff page (same session key as the upload; only downloaded here):
+# a SHA1 marked cheat is caught under any file name, a SHA1 marked legit stops being reported
+# as "unsigned program" context.
+if ($Key -and -not $NoUpload) {
+    try {
+        $vr = Invoke-WebRequest -UseBasicParsing -Uri "$RelayUrl/hashes" -Headers @{ 'X-PCC-Key' = $Key.Trim() } -TimeoutSec 15 -ErrorAction Stop
+        $nc = 0; $nl = 0
+        foreach ($line in ([string]$vr.Content -split "`r?`n")) {
+            if ($line -match '^([0-9a-f]{40}) (cheat|legit) ?(.*)$') {
+                if ($Matches[2] -eq 'cheat') { $KnownHashes[$Matches[1]] = "marcat cheat de staff ($($Matches[3].Trim()))"; $nc++ }
+                else { $LegitHashes[$Matches[1]] = $Matches[3].Trim(); $nl++ }
+            }
+        }
+        Add-Finding INFO 'Sistem' 'Verdicte staff pentru hash-uri' "$nc fisiere marcate cheat si $nl marcate legit pe pagina staff (comparate dupa SHA1, oricum s-ar numi fisierul)."
+    } catch { $Notes.Add('Verdictele staff pentru hash-uri nu au putut fi descarcate de pe serverul staff.') }
+}
+$HashCache = @{}
+function Get-FileHashes([string]$Path) {
+    $k = $Path.ToLowerInvariant()
+    if ($HashCache.ContainsKey($k)) { return $HashCache[$k] }
+    $r = $null
+    try {
+        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($fi.Length -le 100MB) { $r = @{ sha1 = (Get-FileHash -LiteralPath $Path -Algorithm SHA1).Hash.ToLowerInvariant(); sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() } }
+    } catch { }
+    $HashCache[$k] = $r
+    $r
+}
+# A file staff already checked and marked legit (by content, so a renamed cheat cannot pass as it)
+function Test-LegitHash([string]$Path, [string]$Sha1 = '') {
+    if ($LegitHashes.Count -eq 0) { return $false }
+    if ($Sha1 -and $LegitHashes.ContainsKey($Sha1.ToLowerInvariant())) { return $true }
+    if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) { $hs = Get-FileHashes $Path; if ($hs -and $LegitHashes.ContainsKey($hs.sha1)) { return $true } }
+    $false
+}
 
 # ============================================================================
 #  1. SYSTEM INTEGRITY / ANTI-FORENSICS
@@ -1846,7 +1901,8 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
         }
         if (-not $kw -and -not $kwMeta -and $path -and (Test-UserWritablePath $path)) {
             $sig = Get-Signer $path
-            if ($sig.Status -ne 'Valid') {
+            if ($sig.Status -ne 'Valid' -and (Test-LegitHash $path)) { $HashStats.legit++ }
+            elseif ($sig.Status -ne 'Valid') {
                 Add-Finding LOW 'Proces' "Proces nesemnat din folder de user: $name" "Semnatura: $($sig.Status). De verificat manual." $path
             }
         }
@@ -2696,32 +2752,6 @@ Invoke-Section 'Istoric lung (Amcache cu SHA1, SRUM 30 zile + trafic, Jump Lists
     Add-Finding INFO 'Executie' 'Jump Lists analizate' "$($jfiles.Count) fisiere, $jl cai de executabile extrase."
 }
 
-# Optional list of known cheat hashes (SHA1 or SHA256, one per line, "hash name"),
-# from a local file or an https URL given by the staff. Only DOWNLOADED, nothing is sent.
-$KnownHashes = @{}
-# default: the official list next to the official script
-if (-not $HashList) { $HashList = 'https://raw.githubusercontent.com/sizeon407/fivem-pccheck/main/hashes.txt' }
-if ($HashList) {
-    try {
-        $raw = if ($HashList -match '^https://') { (Invoke-WebRequest -Uri $HashList -UseBasicParsing -TimeoutSec 20).Content } else { [IO.File]::ReadAllText($HashList) }
-        foreach ($line in ($raw -split "`r?`n")) {
-            if ($line -match '^\s*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\b\s*(.*)$') { $KnownHashes[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
-        }
-        Add-Finding INFO 'Sistem' 'Lista de hash-uri incarcata' "$($KnownHashes.Count) hash-uri de cheat-uri cunoscute."
-    } catch { $Notes.Add("Lista de hash-uri nu a putut fi incarcata: $($_.Exception.Message)") }
-}
-$HashCache = @{}
-function Get-FileHashes([string]$Path) {
-    $k = $Path.ToLowerInvariant()
-    if ($HashCache.ContainsKey($k)) { return $HashCache[$k] }
-    $r = $null
-    try {
-        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
-        if ($fi.Length -le 100MB) { $r = @{ sha1 = (Get-FileHash -LiteralPath $Path -Algorithm SHA1).Hash.ToLowerInvariant(); sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() } }
-    } catch { }
-    $HashCache[$k] = $r
-    $r
-}
 # Amcache hashes that match the list: file may be long gone, the hash stays
 foreach ($h in $AmcacheSha1.Keys) {
     if ($KnownHashes.ContainsKey($h)) { Add-Finding HIGH 'Executie' "Hash de cheat cunoscut: $(Split-Path $AmcacheSha1[$h] -Leaf)" "SHA1 din Amcache corespunde cu '$($KnownHashes[$h])' din lista de hash-uri. Detectia nu depinde de numele fisierului." "$($AmcacheSha1[$h]) | sha1=$h" }
@@ -2922,6 +2952,8 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
                         $psev = if ($rel) { 'HIGH' } else { 'MEDIUM' }
                         Add-Finding $psev 'Executie' "Executabil nesemnat si protejat rulat: $($t.Name)" "Sectiuni $($pk -join ', ') (VMProtect / Themida / Enigma / UPX). Loaderele de cheat-uri sunt aproape mereu impachetate asa, dar si unele programe legitime; $state. Surse: $src." $ev $(if ($rel) { $rel.When } else { $t.Last })
                         $stats.reported++
+                    } elseif ($rel -and $sig.Status -ne 'Valid' -and (Test-LegitHash $t.Path $t.Sha1)) {
+                        $HashStats.legit++
                     } elseif ($rel -and $sig.Status -ne 'Valid' -and $t.Path -notmatch $DevToolPaths -and $t.Name -notmatch $InstallerNames -and $stats.ctx -lt 20) {
                         $stats.ctx++
                         Add-Finding LOW 'Executie' "Program nesemnat rulat $(if ($rel.Kind -eq 'during') { 'in timpul' } else { 'inainte de' }) FiveM: $($t.Name)" "Program dintr-o locatie a userului, fara semnatura; $state. Surse: $src. Context: de intrebat ce face." $ev $rel.When
@@ -3009,7 +3041,7 @@ Invoke-Section 'Drivere kernel incarcate' {
 #  stick that is pulled out before the check. Only names, times and matches are
 #  reported, never script text, file contents or the MAC address itself.
 # ============================================================================
-Invoke-Section 'Tehnici de ascundere (cod din memorie, DLL sideloading, spoofere, stick USB)' {
+Invoke-Section 'Tehnici de ascundere (cod din memorie, DLL sideloading, spoofere, ora mutata)' {
     # -- 1. Code run from memory: PowerShell logs the script blocks that WINDOWS itself rates as
     #       suspicious (4104, Warning) by default, even when script logging is off. Such a block
     #       that also names a cheat / cheat tool = a loader run without any .exe on disk.
@@ -3087,20 +3119,152 @@ Invoke-Section 'Tehnici de ascundere (cod din memorie, DLL sideloading, spoofere
         }
     } catch { }
 
-    # -- 5. Run from a USB stick and pull it out before the check
-    $sticks = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'USBSTOR\*' -and -not $_.Present })
-    foreach ($s in $sticks) {
-        $rm = $null
-        try { $rm = (Get-PnpDeviceProperty -InstanceId $s.InstanceId -KeyName 'DEVPKEY_Device_LastRemovalDate' -ErrorAction Stop).Data } catch { }
-        if (-not ($rm -is [datetime]) -or $rm -lt $Since) { continue }
-        $mins = [int]($CheckStart - $rm).TotalMinutes
-        $fromStick = @($Findings | Where-Object { $_.Category -eq 'Executie' -and $_.Evidence -match '(?i)^[d-z]:\\' })
-        $sev = if ($mins -le 120 -and $fromStick.Count -gt 0) { 'HIGH' } elseif ($mins -le 120) { 'MEDIUM' } else { 'INFO' }
-        $det = "Stick/disc USB scos cu $mins min inainte de verificare."
-        if ($fromStick.Count -gt 0) { $det += " Exista programe rulate de pe alte unitati (D:-Z:): $(@($fromStick | Select-Object -First 3 | ForEach-Object { $_.Title }) -join '; ')." }
-        $det += ' Un cheat rulat de pe stick nu ramane pe PC; cere sa conecteze stick-ul si sa arate ce contine.'
-        Add-Finding $sev 'Fisiere' "Stick USB scos recent: $($s.FriendlyName)" $det ('scos la {0:yyyy-MM-dd HH:mm}' -f $rm) $rm
+}
+
+# ============================================================================
+#  USB STICKS AND EXTERNAL DRIVES - a loader kept on a stick (or external SSD,
+#  card, phone, mounted image) never touches the internal disk and leaves with
+#  the stick. What stays on the PC: the device, every plug-in time, and the
+#  programs Windows saw running from a drive that is not an internal disk.
+#  Only model names and times; no serial numbers.
+# ============================================================================
+Invoke-Section 'Stick-uri USB si drive-uri externe' {
+    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    # 1. Drive letters of internal disks right now; anything else in a program path was external
+    $internal = @{}; $external = @{}
+    try {
+        foreach ($dk in @(Get-Disk -ErrorAction Stop)) {
+            $isExt = "$($dk.BusType)" -in 'USB', 'SD', 'MMC', '1394', 'File Backed Virtual'
+            foreach ($pt in @(Get-Partition -DiskNumber $dk.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -match '^[A-Za-z]$' })) {
+                $l = ([string]$pt.DriveLetter).ToUpperInvariant()
+                if ($isExt) { $external[$l] = "$($dk.FriendlyName) ($($dk.BusType))" } else { $internal[$l] = 1 }
+            }
+        }
+    } catch { }
+    foreach ($ld in @(Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue)) {
+        $l = $ld.DeviceID.Substring(0, 1).ToUpperInvariant()
+        if ($internal.ContainsKey($l) -or $external.ContainsKey($l)) { continue }
+        if ($ld.DriveType -eq 3) { $internal[$l] = 1 }
+        elseif ($ld.DriveType -eq 2) { $external[$l] = 'unitate amovibila' }
+        elseif ($ld.DriveType -eq 4) { $external[$l] = 'unitate de retea' }
+        elseif ($ld.DriveType -eq 5) { $external[$l] = 'CD/DVD sau imagine ISO' }
     }
+    if ($env:SystemDrive) { $internal[$env:SystemDrive.Substring(0, 1).ToUpperInvariant()] = 1 }
+
+    # 2. Storage devices ever attached through USB (sticks, card readers, external SSD/HDD incl. UASP)
+    $devs = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-PnpDevice -Class DiskDrive -ErrorAction SilentlyContinue)) {
+        $usb = $d.InstanceId -like 'USBSTOR\*'
+        if (-not $usb) { try { $usb = "$((Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data)" -like 'USB\*' } catch { } }
+        if (-not $usb) { continue }
+        $pr = @{}
+        try { Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_FirstInstallDate', 'DEVPKEY_Device_LastArrivalDate', 'DEVPKEY_Device_LastRemovalDate' -ErrorAction Stop | ForEach-Object { if ($_.Data -is [datetime]) { $pr[$_.KeyName] = $_.Data } } } catch { }
+        $devs.Add([pscustomobject]@{ Name = $d.FriendlyName; Present = [bool]$d.Present; First = $pr['DEVPKEY_Device_FirstInstallDate']; Arrival = $pr['DEVPKEY_Device_LastArrivalDate']; Removal = $pr['DEVPKEY_Device_LastRemovalDate'] })
+    }
+
+    # 3. Every plug-in in the period (Partition/Diagnostic 1006: one event per connection, with the model)
+    $plugs = New-Object System.Collections.Generic.List[object]
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Partition/Diagnostic'; Id = 1006; StartTime = $Since } -MaxEvents 500 -ErrorAction Stop | ForEach-Object {
+            $x = [xml]$_.ToXml(); $dd = @{}; foreach ($n in $x.Event.EventData.Data) { $dd[$n.Name] = $n.'#text' }
+            if ("$($dd['BusType'])" -notin '7', '12', '13') { return }     # 7 USB, 12 SD, 13 MMC
+            $cap = [int64]0; [void][int64]::TryParse("$($dd['Capacity'])", [ref]$cap)
+            if ($cap -le 0) { return }                                       # capacity 0 = unplugged
+            $model = ("$($dd['Manufacturer']) $($dd['Model'])").Trim()
+            $last = $plugs | Where-Object { $_.Model -eq $model } | Select-Object -Last 1
+            if ($last -and [math]::Abs(($last.When - $_.TimeCreated).TotalMinutes) -lt 2) { return }   # one plug-in = several partition events
+            $plugs.Add([pscustomobject]@{ When = $_.TimeCreated; Model = $model; GB = [math]::Round($cap / 1GB, 1) })
+        }
+    } catch { }
+
+    # 4. Programs Windows saw running from something that is not an internal disk
+    $off = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $ExecTraces.Values) {
+        $where = $null
+        if ($t.Path -match '^([A-Za-z]):\\') {
+            $l = $Matches[1].ToUpperInvariant()
+            if ($internal.ContainsKey($l) -or (Test-GamePath $t.Path)) { continue }
+            $where = if ($external.ContainsKey($l)) { "de pe $($l): ($($external[$l])), conectat acum" } else { "de pe $($l):, unitate care NU mai e conectata" }
+            $gone = -not $external.ContainsKey($l)
+        } elseif ($t.OffVolume) {
+            $where = 'de pe un volum care NU mai e conectat (Windows nu ii mai gaseste litera)'; $gone = $true
+        } else { continue }
+        $off.Add([pscustomobject]@{ T = $t; Where = $where; Gone = $gone; Rel = (Get-SessionRelation $t.Times); Timed = (@($t.Sources | Where-Object { $timedSrc -contains $_ }).Count -gt 0) })
+    }
+    $nOff = 0
+    foreach ($o in @($off | Sort-Object { if ($_.T.Last) { $_.T.Last } else { [datetime]::MinValue } } -Descending)) {
+        if ($nOff -ge 15) { break }
+        $t = $o.T
+        if (-not $o.Timed -and -not $o.Rel) { continue }      # undated only (ShimCache): may be older than the period
+        $label = if ($t.Path) { $t.Path } elseif ($t.OffPath) { $t.OffPath } else { $t.Name }
+        $sev = if ($o.Gone -and $o.Rel) { 'HIGH' } elseif ($o.Gone -or $o.Rel) { 'MEDIUM' } else { 'LOW' }
+        if ($t.Name -match $InstallerNames -and $sev -ne 'LOW') { $sev = 'LOW' }
+        $det = "Rulat $($o.Where)$(if ($o.Rel) { "; $($o.Rel.Text)" }). Surse: $((@($t.Sources) | Sort-Object) -join ', ')."
+        $det += if ($o.Gone) { ' Programul a plecat odata cu stick-ul/discul: cere sa il conecteze si sa arate fisierul.' } else { ' Unitatea e conectata acum: cere sa deschida folderul pe screenshare.' }
+        Add-Finding $sev 'Fisiere' "Program rulat de pe stick/drive extern: $($t.Name)" $det $(if ($t.Sha1) { "$label | sha1=$($t.Sha1)" } else { $label }) $(if ($o.Rel) { $o.Rel.When } else { $t.Last })
+        $nOff++
+    }
+
+    # 5. Plugged in around a FiveM session, or pulled out right before this check
+    foreach ($pl in @($plugs | Select-Object -Last 50)) {
+        $s = @($FiveMSessions | Where-Object { $pl.When -ge $_.Start.AddMinutes(-15) -and $pl.When -le $_.End })[0]
+        if ($s) {
+            Add-Finding $(if ($nOff -gt 0) { 'MEDIUM' } else { 'LOW' }) 'Fisiere' "Stick/disc USB conectat in jurul unei sesiuni FiveM: $($pl.Model)" ("Conectat la {0:yyyy-MM-dd HH:mm}, sesiunea FiveM {1:yyyy-MM-dd HH:mm}-{2:HH:mm}. Singur nu e o dovada (muzica, poze, incarcare telefon); conteaza impreuna cu programele rulate de pe el." -f $pl.When, $s.Start, $s.End) "$($pl.Model), $($pl.GB) GB" $pl.When
+        }
+    }
+    foreach ($dv in $devs) {
+        if ($dv.Present -or -not $dv.Removal -or $dv.Removal -lt $Since) { continue }
+        $mins = [int]($CheckStart - $dv.Removal).TotalMinutes
+        if ($mins -gt 120) { continue }
+        $goneRuns = @($off | Where-Object { $_.Gone })
+        $sev = if ($goneRuns.Count -gt 0) { 'HIGH' } else { 'MEDIUM' }
+        $det = "Scos cu $mins min inainte de verificare."
+        if ($goneRuns.Count -gt 0) { $det += " Programe rulate de pe unitati care nu mai sunt conectate: $(@($goneRuns | Select-Object -First 3 | ForEach-Object { $_.T.Name }) -join ', ')." }
+        $det += ' Un cheat rulat de pe stick nu ramane pe PC; cere sa conecteze stick-ul si sa arate ce contine.'
+        Add-Finding $sev 'Fisiere' "Stick/disc USB scos chiar inainte de verificare: $($dv.Name)" $det ('scos la {0:yyyy-MM-dd HH:mm}' -f $dv.Removal) $dv.Removal
+    }
+
+    # 6. Inventory for staff
+    $recent = @($devs | Where-Object { ($_.Arrival -and $_.Arrival -ge $Since) -or ($_.Removal -and $_.Removal -ge $Since) -or $_.Present })
+    $inv = @($recent | Select-Object -First 12 | ForEach-Object { '{0}{1}{2}' -f $_.Name, $(if ($_.Present) { ' [conectat acum]' } else { '' }), $(if ($_.Arrival) { ' conectat ultima data {0:yyyy-MM-dd HH:mm}' -f $_.Arrival } else { '' }) })
+    Add-Finding INFO 'Fisiere' 'Stick-uri USB si drive-uri externe analizate' ("{0} dispozitive de stocare USB cunoscute de Windows, {1} folosite in perioada verificata; {2} conectari in jurnal; {3} programe rulate de pe unitati externe. Unitati externe acum: {4}." -f $devs.Count, $recent.Count, $plugs.Count, $off.Count, $(if ($external.Count) { (@($external.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '; ') } else { 'niciuna' })) ($inv -join ' || ')
+}
+
+# ============================================================================
+#  SHA1 FINGERPRINTS - unsigned programs from user locations that ran in the
+#  period. Only the hash and the file name go in the report: staff can look
+#  each one up on VirusTotal and the staff server matches the same file across
+#  players whatever it is renamed to. The file itself is never sent.
+# ============================================================================
+$HashInventory = New-Object System.Collections.Generic.List[object]
+Invoke-Section 'Amprente SHA1 (programe nesemnate rulate)' {
+    $timedSrc = @('BAM', 'Prefetch', 'PCA', 'UserAssist', 'WER', 'SRUM')
+    $seen = @{}
+    foreach ($t in @($ExecTraces.Values | Sort-Object { if ($_.Last) { $_.Last } else { [datetime]::MinValue } } -Descending)) {
+        if ($HashInventory.Count -ge 150) { break }
+        if (-not $t.Path -or $t.Path -notmatch '(?i)\.(exe|dll|scr|com)$') { continue }
+        if (-not (Test-UserWritablePath $t.Path) -or (Test-GamePath $t.Path) -or $t.Path -match $DevToolPaths) { continue }
+        $timed = @($t.Sources | Where-Object { $timedSrc -contains $_ }).Count -gt 0
+        $rel = Get-SessionRelation $t.Times
+        if (-not $timed -and -not $rel) { continue }
+        $exists = Test-Path -LiteralPath $t.Path -PathType Leaf
+        $sha1 = ''; $sig = 'sters'
+        if ($exists) {
+            $sg = Get-Signer $t.Path
+            if ($sg.Status -eq 'Valid') { continue }
+            $sig = $sg.Status
+            $hs = Get-FileHashes $t.Path; if ($hs) { $sha1 = $hs.sha1 }
+        }
+        if (-not $sha1 -and $t.Sha1) { $sha1 = $t.Sha1.ToLowerInvariant() }   # deleted: Amcache kept the hash
+        if ($sha1 -notmatch '^[0-9a-f]{40}$' -or $seen.ContainsKey($sha1)) { continue }
+        $seen[$sha1] = 1
+        $HashInventory.Add([ordered]@{
+                sha1 = $sha1; name = (Hide-Personal $t.Name); path = (Hide-Personal $t.Path); exists = [bool]$exists; sig = $sig
+                last = $(if ($t.Last) { $t.Last.ToString('yyyy-MM-dd HH:mm') } else { '' }); rel = $(if ($rel) { $rel.Kind } else { '' })
+                known = $(if ($KnownHashes.ContainsKey($sha1)) { 'cheat' } elseif ($LegitHashes.ContainsKey($sha1)) { 'legit' } else { '' })
+            })
+    }
+    Add-Finding INFO 'Executie' 'Amprente SHA1 colectate' ("{0} programe nesemnate din locatii ale userului, rulate in perioada verificata (lista Amprente, cu VirusTotal). {1} omise pentru ca staff le-a marcat legit." -f $HashInventory.Count, $HashStats.legit)
 }
 
 Invoke-Section 'Hardware (DMA / spoofere de input)' {
@@ -3536,6 +3700,7 @@ $content = [ordered]@{
     findings = @($sorted | ForEach-Object { [ordered]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title; detail = $_.Detail; evidence = $_.Evidence; when = $_.When } })
     sections = $SectionLog.ToArray()
     notes = @($Notes | ForEach-Object { Hide-Personal $_ })
+    hashes = @($HashInventory)
     session = [ordered]@{ keyId = $SessionKeyId; discord = $SessionDiscord;keyExpires = $(if ($SessionKeyExpires) { $SessionKeyExpires.ToString('yyyy-MM-dd HH:mm') } else { '' }) }
 }
 $contentJson = (ConvertTo-Json -InputObject $content -Depth 6 -Compress).Replace('</', '<\/')
@@ -3678,6 +3843,8 @@ tr.flash td{background:#20242a}
 .seal .st{font-weight:600}
 .seal .st.ok{color:var(--ok)}.seal .st.bad{color:var(--high)}.seal .st.na{color:var(--muted)}
 .small{font-size:12.5px;color:var(--muted)}
+.vt{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}.vtl{font-size:12px;color:var(--focus);text-decoration:none;border:1px solid var(--line2);padding:2px 8px;display:inline-block;margin-top:4px}.vtl:hover{border-color:var(--focus)}.vtl:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+table.hashes td:first-child{min-width:220px}
 footer{border-top:1px solid var(--line);color:var(--faint);font-size:12px;padding:16px 0 40px}
 /* responsive */
 @media (max-width:1100px){.verdict{grid-template-columns:1fr 1fr}.verdict>div:nth-child(2){grid-column:1/-1;border-left:0;border-top:1px solid var(--line);order:3}}
@@ -3809,9 +3976,13 @@ Object.keys(cats).sort(function(a,b){var ia=CAT_ORDER.indexOf(a),ib=CAT_ORDER.in
   list.forEach(function(f){g.appendChild(itemView(f));});
   s3.appendChild(g);
 });
+/* VirusTotal lookup by hash only: nothing is uploaded, the page just searches the fingerprint */
+function vtLink(h){return el("a",{cls:"vtl",href:"https://www.virustotal.com/gui/file/"+h,target:"_blank",rel:"noopener noreferrer",title:"Cauta amprenta "+h+" pe VirusTotal"},["VirusTotal "+h.substr(0,8)+"\u2026"]);}
 function evBlock(text){
   var box=el("div",{cls:"ev",text:text});
   var wrap=el("div",null,[box]);
+  var hs=[];(String(text).match(/\b([0-9a-f]{64}|[0-9a-f]{40})\b/gi)||[]).forEach(function(x){x=x.toLowerCase();if(hs.indexOf(x)<0)hs.push(x);});
+  if(hs.length){var vl=el("div",{cls:"vt"});hs.slice(0,4).forEach(function(x){vl.appendChild(vtLink(x));});wrap.appendChild(vl);}
   if(text.split("\n").length>5||text.length>420){var b=el("button",{cls:"more",type:"button","aria-expanded":"false",text:"arata tot"});
     b.addEventListener("click",function(){var o=box.classList.toggle("open");b.setAttribute("aria-expanded",o);b.textContent=o?"restrange":"arata tot";});wrap.appendChild(b);}
   return wrap;
@@ -3884,6 +4055,23 @@ document.addEventListener("click",function(e){var a=e.target.closest("[data-ref]
   seg.querySelectorAll("button").forEach(function(b,i){b.setAttribute("aria-pressed",String(state.sev[SEV[i]]));});render();
   var row=document.getElementById(id);if(row){row.scrollIntoView({block:"center"});row.classList.add("flash");setTimeout(function(){row.classList.remove("flash");},1600);row.setAttribute("tabindex","-1");row.focus({preventScroll:true});}});
 
+/* fingerprints of unsigned programs: VirusTotal + staff verdicts */
+var HS=arr(C.hashes);
+var sH=section("amprente","Amprente SHA1",HS.length+" programe nesemnate");
+sH.appendChild(el("p",{cls:"small",style:"margin:0 0 12px;max-width:72ch",text:"Programe fara semnatura, din locatii ale userului, rulate in perioada verificata. Amprenta identifica fisierul oricum ar fi redenumit: VirusTotal arata ce stiu antivirusurile despre el, iar pagina staff arata daca acelasi fisier a aparut si la alti jucatori. Nu s-a trimis niciun fisier, doar amprenta."}));
+if(!HS.length){sH.appendChild(el("p",{cls:"small",text:"Niciun program nesemnat rulat din locatii ale userului."}));}else{
+  var REL={during:"in timpul FiveM",before:"inainte de FiveM"};
+  var ht=el("table",{cls:"hashes"});ht.appendChild(el("thead",null,[el("tr",null,["Program","Rulat","Staff","Amprenta"].map(function(x){return el("th",{text:x});}))]));
+  var hb=el("tbody");HS.forEach(function(h){
+    var stv=h.known==="cheat"?el("span",{cls:"sev HIGH",text:"CHEAT"}):h.known==="legit"?el("span",{cls:"mark ok",text:"legit"}):el("span",{cls:"small",text:"\u2014"});
+    hb.appendChild(el("tr",null,[
+      el("td",null,[el("div",{text:h.name}),el("div",{cls:"small mono",style:"word-break:break-all",text:h.path}),el("div",{cls:"small",text:h.exists?"exista \u00b7 semnatura: "+h.sig:"fisier sters (amprenta din Amcache)"})]),
+      el("td",{cls:"when"},[el("div",{text:h.last||"\u2014"}),h.rel?el("div",{cls:"sev MEDIUM",text:REL[h.rel]||h.rel}):null]),
+      el("td",null,[stv]),
+      el("td",null,[el("div",{cls:"mono small",style:"word-break:break-all",text:h.sha1}),vtLink(h.sha1)])
+    ]));});
+  ht.appendChild(hb);sH.appendChild(el("div",{style:"overflow-x:auto"},[ht]));}
+
 /* 07 integrity + methodology */
 var s7=section("integritate","Integritate si metodologie");
 var st=el("span",{cls:"st na",text:"se verifica..."});
@@ -3929,7 +4117,7 @@ right.appendChild(el("div",{cls:"label",text:"Note"}));
 var nl=el("ul",{cls:"notes"});arr(C.notes).forEach(function(n){nl.appendChild(el("li",{text:n}));});if(!arr(C.notes).length)nl.appendChild(el("li",{text:"Fara note."}));
 right.appendChild(nl);
 right.appendChild(el("div",{cls:"label",style:"margin-top:18px",text:"Confidentialitate"}));
-right.appendChild(el("p",{cls:"small",text:"Verificare locala, doar citire. Nu s-au colectat fisiere personale, istoric browser, parole, IP sau HWID; nimic nu a fost trimis pe internet. Din memoria serviciilor Windows s-au extras doar nume de programe si domenii din lista de cheat-uri. Numele userului si al PC-ului sunt mascate."}));
+right.appendChild(el("p",{cls:"small",text:"Verificare locala, doar citire. Nu s-au colectat fisiere personale, istoric browser, parole, IP sau HWID. Pe internet a plecat doar acest raport, catre serverul staff (cu amprentele SHA1 ale programelor nesemnate); niciun fisier de pe PC. Din memoria serviciilor Windows s-au extras doar nume de programe si domenii din lista de cheat-uri. Numele userului si al PC-ului sunt mascate."}));
 right.appendChild(el("p",{cls:"small mono",style:"word-break:break-all",text:"Amprenta script (SHA256): "+(M.scriptHash||"necunoscut")}));
 right.appendChild(el("p",{cls:"small",text:"Sistem: "+M.os+" \u00b7 Administrator: "+(M.admin?"da":"nu")+" \u00b7 FiveM pornit: "+(M.fivemRunning?"da":"nu")}));
 cols.appendChild(el("div",null,[mt]));cols.appendChild(right);s7.appendChild(cols);
