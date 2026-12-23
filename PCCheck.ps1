@@ -4240,7 +4240,7 @@ $content = [ordered]@{
     findings = @($sorted | ForEach-Object { [ordered]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title; detail = $_.Detail; evidence = $_.Evidence; when = $_.When } })
     sections = $SectionLog.ToArray()
     notes = @($Notes | ForEach-Object { Hide-Personal $_ })
-    hashes = @($HashInventory)
+    hashes = $HashInventory.ToArray()   # @($List[object]) throws "Argument types do not match" in PS 5.1
     session = [ordered]@{ keyId = $SessionKeyId; discord = $SessionDiscord;keyExpires = $(if ($SessionKeyExpires) { $SessionKeyExpires.ToString('yyyy-MM-dd HH:mm') } else { '' }) }
 }
 $contentJson = (ConvertTo-Json -InputObject $content -Depth 6 -Compress).Replace('</', '<\/')
