@@ -1204,6 +1204,7 @@ function Get-DeletedSeverity([string]$Path) {
 $ExecTraces = @{}
 $UsnDeleted = @{}   # lower-case file name -> deletion time (from the NTFS journal)
 $UsnDeletedPath = @{}   # lower-case file name -> full path of the deleted file (folder resolved from the journal)
+$UsnDelList = New-Object System.Collections.Generic.List[object]   # every deletion: Name, Path, When (bursts = self-destruct clean-up)
 
 # FiveM play sessions (Start/End/Source), from CitizenFX logs + the running game.
 # Every timed execution is placed against them: before / during / after playing.
@@ -2549,6 +2550,7 @@ if (-not $SkipUsn) {
                     if ($dir) { $full = Join-Path $dir $e.Name }
                 }
                 if (-not $UsnDeleted.ContainsKey($lk) -or $UsnDeleted[$lk] -lt $when) { $UsnDeleted[$lk] = $when; if ($full -ne $e.Name) { $UsnDeletedPath[$lk] = $full } }
+                if ($UsnDelList.Count -lt 20000) { $UsnDelList.Add([pscustomobject]@{ Name = $e.Name; Path = $full; When = $when }) }
                 $kw = Find-Keyword $e.Name
                 if ($kw) {
                     Add-Finding $kw.Severity 'Stergere' "Fisier sters: $($e.Name)" "Potrivire '$($kw.Word)' ($($kw.Kind)) pe $($d.DeviceID)." $full $when
@@ -2832,6 +2834,184 @@ Invoke-Section 'Code Integrity / Smart App Control (programe si injectari blocat
 # ============================================================================
 #  10b. CORRELATION - one finding per program, with every source that saw it
 # ============================================================================
+# ============================================================================
+#  SELF-DESTRUCT AND DISABLED LOGGING - a cheat's "destruct" unloads it, deletes
+#  its files (often through "cmd /c ping ... & del"), and wipes what it can:
+#  Prefetch, logs, Sysmon. What it cannot wipe: the helper processes it used,
+#  the burst of deletions in the NTFS journal, and the logging it switched off.
+#  Runs before the correlation so that Sysmon's history joins the other sources.
+# ============================================================================
+Invoke-Section 'Self-destruct, Sysmon si jurnale dezactivate' {
+    $sdStats = @{ sysmon = 'neinstalat'; selfdel = 0; bursts = 0; sysEvents = 0 }
+    # ---- 1. Sysmon: running (an extra source), installed but stopped/disabled, or removed
+    $sysChan = 'Microsoft-Windows-Sysmon/Operational'
+    $sysDrv = $null; $sysSvc = $null
+    foreach ($k in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services' -ErrorAction SilentlyContinue)) {
+        $q = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        if (-not $q) { continue }
+        if ($q.Type -in 1, 2) {
+            # the driver keeps its rules under Parameters and registers minifilter altitude 385201,
+            # whatever name it was installed under (sysmon -d <name>)
+            $pp = Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'Parameters') -ErrorAction SilentlyContinue
+            $alt = @(Get-ChildItem -LiteralPath (Join-Path $k.PSPath 'Instances') -ErrorAction SilentlyContinue | ForEach-Object { (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).Altitude }) -contains '385201'
+            if ($alt -or ($pp -and $null -ne $pp.HashingAlgorithm -and $null -ne $pp.Rules)) { $sysDrv = [pscustomobject]@{ Name = $k.PSChildName; Start = $q.Start; Image = [string]$q.ImagePath } }
+        } elseif ($q.Type -in 16, 32 -and "$($q.ImagePath)" -match '(?i)^"?[a-z]:\\windows\\[^\\]+\.exe"?$') {
+            # the service exe sits directly in C:\Windows; recognise it by its version info, not its name
+            $img = ("$($q.ImagePath)").Trim('"')
+            $prod = ''; try { $prod = [Diagnostics.FileVersionInfo]::GetVersionInfo($img).ProductName } catch { }
+            if ($prod -match '(?i)Sysmon' -or (Split-Path $img -Leaf) -match '(?i)^sysmon(64)?a?\.exe$') { $sysSvc = [pscustomobject]@{ Name = $k.PSChildName; Start = $q.Start; Image = $img } }
+        }
+    }
+    $chanReg = Test-Path -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\$sysChan"
+    $evtx = Join-Path $env:SystemRoot 'System32\winevt\Logs\Microsoft-Windows-Sysmon%4Operational.evtx'
+    $sysInfo = $null; try { $sysInfo = Get-WinEvent -ListLog $sysChan -ErrorAction Stop } catch { }
+    $newest = $null; try { $newest = (Get-WinEvent -LogName $sysChan -MaxEvents 1 -ErrorAction Stop).TimeCreated } catch { }
+    $drvRunning = $false; $svcRunning = $false
+    if ($sysDrv) { try { $drvRunning = (Get-CimInstance Win32_SystemDriver -Filter "Name='$($sysDrv.Name)'" -ErrorAction Stop).State -eq 'Running' } catch { } }
+    if ($sysSvc) { try { $svcRunning = (Get-Service -Name $sysSvc.Name -ErrorAction Stop).Status -eq 'Running' } catch { } }
+    if ($sysDrv -or $sysSvc) {
+        if ($sysDrv -and $sysSvc -and $drvRunning -and $svcRunning -and $sysInfo -and $sysInfo.IsEnabled) {
+            $sdStats.sysmon = 'activ'
+            Add-Finding INFO 'Sistem' 'Sysmon activ' 'Sysmon ruleaza: istoricul lui (programe pornite, fisiere sterse, acces la memoria FiveM) este folosit ca sursa suplimentara.' "$($sysSvc.Image) | driver $($sysDrv.Name)"
+        } else {
+            $sdStats.sysmon = 'oprit'
+            $why = New-Object System.Collections.Generic.List[string]
+            if (-not $sysSvc) { $why.Add('serviciul Sysmon lipseste') } elseif (-not $svcRunning) { $why.Add("serviciul $($sysSvc.Name) nu ruleaza (Start=$($sysSvc.Start))") }
+            if (-not $sysDrv) { $why.Add('driverul Sysmon lipseste') } elseif (-not $drvRunning) { $why.Add("driverul $($sysDrv.Name) nu e incarcat (Start=$($sysDrv.Start))") }
+            if ($sysInfo -and -not $sysInfo.IsEnabled) { $why.Add('jurnalul Sysmon este dezactivat') }
+            Add-Finding HIGH 'Anti-forensic' 'Sysmon instalat, dar oprit sau dezactivat' ("Sysmon inregistreaza fiecare program pornit si fiecare fisier sters. Aici e instalat, dar nu mai functioneaza: {0}. Self-destruct-urile il opresc ca sa nu ramana urme.{1}" -f ($why -join '; '), $(if ($newest) { ' Ultimul eveniment: {0:yyyy-MM-dd HH:mm}.' -f $newest } else { '' })) ("{0} | driver {1}" -f $(if ($sysSvc) { $sysSvc.Image } else { '-' }), $(if ($sysDrv) { $sysDrv.Name } else { '-' })) $newest
+        }
+    } elseif ($chanReg -or (Test-Path -LiteralPath $evtx)) {
+        # the log stays behind when the binaries are removed (sysmon -u)
+        if ($newest -and $newest -ge $Since) {
+            $sdStats.sysmon = 'dezinstalat'
+            Add-Finding HIGH 'Anti-forensic' 'Sysmon dezinstalat recent' ("Jurnalul Sysmon are evenimente pana la {0:yyyy-MM-dd HH:mm}, dar Sysmon nu mai este instalat: a fost scos in perioada verificata." -f $newest) $evtx $newest
+        } else { $sdStats.sysmon = 'dezinstalat inainte de perioada' }
+    }
+    # Sysmon's own events about itself
+    if ($sysInfo) {
+        try {
+            Get-WinEvent -FilterHashtable @{ LogName = $sysChan; Id = 4, 16; StartTime = $Since } -MaxEvents 200 -ErrorAction Stop | ForEach-Object {
+                $msg = [string]$_.Message
+                if ($_.Id -eq 4 -and $msg -match '(?i)State:\s*Stopped') { Add-Finding HIGH 'Anti-forensic' 'Sysmon oprit (eveniment Sysmon 4)' 'Sysmon a inregistrat chiar oprirea propriului serviciu.' 'Sysmon/Operational 4' $_.TimeCreated }
+                elseif ($_.Id -eq 16) { Add-Finding MEDIUM 'Anti-forensic' 'Configuratia Sysmon schimbata (eveniment Sysmon 16)' 'Regulile Sysmon au fost inlocuite. O configuratie goala opreste inregistrarea fara sa opreasca serviciul.' 'Sysmon/Operational 16' $_.TimeCreated }
+            }
+        } catch { }
+    }
+    # tracking services switched to Disabled inside the period (System 7040; key name is not localised)
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7040; StartTime = $Since } -ErrorAction Stop | ForEach-Object {
+            if ($_.Properties.Count -lt 4) { return }
+            $svcKey = [string]$_.Properties[3].Value; $newT = [string]$_.Properties[2].Value
+            if ($svcKey -match '(?i)^(sysmon\w*|eventlog|sysmain|pcasvc|dps|wdiservicehost|wdisystemhost)$' -or ($sysSvc -and $svcKey -eq $sysSvc.Name)) {
+                if ($newT -match '(?i)disabled|dezactivat|deaktiviert|desactiv|disattivat|uitgeschakeld') {
+                    Add-Finding HIGH 'Anti-forensic' "Serviciu de urmarire dezactivat: $svcKey" ("Tipul de pornire a fost schimbat in '{0}' in perioada verificata. Fara el Windows nu mai inregistreaza programele rulate." -f $newT) "System 7040 | $([string]$_.Properties[0].Value)" $_.TimeCreated
+                }
+            }
+        }
+    } catch { }
+
+    # ---- 2. Sysmon history as a source (process starts, injection / memory access into FiveM, deletions)
+    if ($sysInfo -and $sysInfo.RecordCount -gt 0) {
+        $nSelf = 0; $nAcc = 0
+        try {
+            $xp = "*[System[(EventID=1 or EventID=8 or EventID=10 or EventID=23 or EventID=26) and TimeCreated[@SystemTime>='$($Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))']]]"
+            Get-WinEvent -LogName $sysChan -FilterXPath $xp -MaxEvents 8000 -ErrorAction Stop | ForEach-Object {
+                $ev = $_; $sdStats.sysEvents++
+                $x = [xml]$ev.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = [string]$n.'#text' }
+                if ($ev.Id -eq 1) {
+                    Add-ExecTrace $d['Image'] 'Sysmon' $ev.TimeCreated
+                    $cl = $d['CommandLine']
+                    if ($nSelf -lt 10 -and $cl -match '(?i)\b(del|erase|Remove-Item|rd|rmdir)\b' -and $cl -match '(?i)\b(ping|timeout|choice|Start-Sleep|waitfor)\b' -and $cl -match '(?i)\.(exe|dll|sys)\b') {
+                        Add-Finding HIGH 'Anti-forensic' 'Comanda de auto-stergere (istoric Sysmon)' 'O linie de comanda care asteapta cateva secunde si apoi sterge un executabil: exact cum se sterge singur un cheat la "destruct".' $cl $ev.TimeCreated
+                        $nSelf++
+                    }
+                } elseif ($ev.Id -in 8, 10) {
+                    if ($d['TargetImage'] -notmatch '(?i)\\FiveM[^\\]*\.exe$|GTAProcess|\\GTA5\.exe$') { return }
+                    $src = $d['SourceImage']
+                    if (-not $src -or $src -match '(?i)^[a-z]:\\windows\\' -or (Test-GamePath $src) -or $nAcc -ge 15) { return }
+                    if ($ev.Id -eq 10) {
+                        $ga = 0; try { $ga = [Convert]::ToInt32(($d['GrantedAccess'] -replace '^0x', ''), 16) } catch { }
+                        if (-not ($ga -band 0x38)) { return }   # needs VM_OPERATION / VM_READ / VM_WRITE
+                    }
+                    $sg = Get-Signer $src
+                    if ($sg.Status -eq 'Valid' -and (Test-TrustedSigner $sg)) { return }
+                    $nAcc++
+                    $inj = $ev.Id -eq 8
+                    Add-Finding $(if ($inj -or $sg.Status -ne 'Valid') { 'HIGH' } else { 'MEDIUM' }) 'Extern' "Istoric Sysmon: $(Split-Path $src -Leaf) $(if ($inj) { 'a creat un thread in FiveM' } else { 'a deschis memoria FiveM' })" ("{0} Semnatura: {1} {2}. Sysmon pastreaza evenimentul chiar daca programul a fost inchis si sters intre timp." -f $(if ($inj) { 'Thread creat din alt proces = injectie de cod.' } else { "Acces $($d['GrantedAccess']) (citire/scriere memorie)." }), $sg.Status, $sg.Signer) $src $ev.TimeCreated
+                } elseif ($ev.Id -in 23, 26) {
+                    $tf = $d['TargetFilename']
+                    if ($tf -match '(?i)\.(exe|dll|sys|asi|ahk|lua)$' -and $UsnDelList.Count -lt 20000) { $UsnDelList.Add([pscustomobject]@{ Name = (Split-Path $tf -Leaf); Path = $tf; When = $ev.TimeCreated }) }
+                }
+            }
+        } catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound') { $Notes.Add('Jurnalul Sysmon nu a putut fi citit complet.') } }
+    }
+
+    # ---- 3. Self-delete: a program that ran, then a helper (cmd/ping/timeout/powershell) ran and the
+    #         program's file vanished seconds later. Needs no Sysmon: Prefetch keeps the helper's run times.
+    $helperTimes = New-Object System.Collections.Generic.List[object]
+    foreach ($tr in $ExecTraces.Values) { if ($tr.Name -match '(?i)^(cmd|ping|timeout|choice|powershell|pwsh|wscript|cscript|waitfor)\.exe$') { foreach ($tm in $tr.Times) { $helperTimes.Add([pscustomobject]@{ Name = $tr.Name.ToLowerInvariant(); When = $tm }) } } }
+    $cands = @($UsnDelList | Where-Object { $_.Name -match '(?i)\.(exe|dll)$' -and $_.Path -match '^[A-Za-z]:\\' -and (Test-UserWritablePath $_.Path) -and $_.Name -notmatch $InstallerNames -and $_.Path -notmatch $DevToolPaths } | Sort-Object When -Descending)
+    $doneSd = @{}
+    foreach ($dl in $cands) {
+        if ($sdStats.selfdel -ge 10) { break }
+        if ($doneSd.ContainsKey($dl.Path.ToLowerInvariant())) { continue }
+        $h = @($helperTimes | Where-Object { $s = ($dl.When - $_.When).TotalSeconds; $s -ge -5 -and $s -le 90 })
+        if ($h.Count -eq 0) { continue }
+        $tr = $ExecTraces[$dl.Path.ToLowerInvariant()]
+        if (-not $tr) { $tr = $ExecTraces['name:' + $dl.Name.ToLowerInvariant()] }
+        if (-not $tr) { continue }                       # never seen running: an ordinary deletion
+        if (Test-AppUpdated $dl.Path) { continue }       # replaced by an update, still installed
+        $ran = @($tr.Times | Where-Object { $_ -le $dl.When -and ($dl.When - $_).TotalMinutes -le 240 } | Sort-Object -Descending)[0]
+        # cmd / powershell alone run all the time: they count only for a program deleted soon after it
+        # ran, outside Temp (installers clean their own Temp files that way)
+        $sleepers = @($h | Where-Object { $_.Name -match '^(ping|timeout|choice|waitfor)\.exe$' })
+        if ($sleepers.Count -eq 0 -and (-not $ran -or ($dl.When - $ran).TotalMinutes -gt 15 -or $dl.Path -match '(?i)\\Temp\\')) { continue }
+        $rel = Get-SessionRelation $tr.Times
+        $afterSess = @($FiveMSessions | Where-Object { $dl.When -ge $_.Start -and $dl.When -le $_.End.AddMinutes(120) }).Count -gt 0
+        $helpers = (@($h | ForEach-Object { $_.Name } | Select-Object -Unique) -join ', ')
+        $doneSd[$dl.Path.ToLowerInvariant()] = 1
+        Add-Finding $(if ($rel -or $afterSess) { 'HIGH' } else { 'MEDIUM' }) 'Anti-forensic' "Program care s-a sters singur (self-destruct): $($dl.Name)" ("Sters la {0:yyyy-MM-dd HH:mm:ss}; cu cateva secunde inainte au rulat {1}: tiparul 'asteapta, apoi sterge executabilul' folosit de cheat-uri la destruct.{2}{3}" -f $dl.When, $helpers, $(if ($ran) { ' Programul rulase la {0:yyyy-MM-dd HH:mm:ss}.' -f $ran } else { '' }), $(if ($rel) { " $($rel.Text)." } elseif ($afterSess) { ' Stergerea a avut loc in timpul sau imediat dupa o sesiune FiveM.' } else { '' })) $(if ($tr.Sha1) { "$($dl.Path) | sha1=$($tr.Sha1)" } else { $dl.Path }) $dl.When
+        $sdStats.selfdel++
+    }
+
+    # ---- 4. Deletion burst: several executables from user folders gone within 2 minutes, at least one
+    #         of which had run (installers in Temp and app updates are left out)
+    $ex = @($UsnDelList | Where-Object { $_.Name -match '(?i)\.(exe|dll|sys|asi|ahk|lua|bat|ps1)$' -and $_.Path -match '^[A-Za-z]:\\' -and (Test-UserWritablePath $_.Path) -and $_.Path -notmatch '(?i)\\Temp\\' -and $_.Path -notmatch $DevToolPaths } | Sort-Object When)
+    $i = 0
+    while ($i -lt $ex.Count -and $sdStats.bursts -lt 5) {
+        $j = $i
+        while ($j + 1 -lt $ex.Count -and ($ex[$j + 1].When - $ex[$i].When).TotalSeconds -le 120) { $j++ }
+        $grp = @($ex[$i..$j]); $i = $j + 1
+        $files = @($grp | ForEach-Object { $_.Path } | Select-Object -Unique)
+        if ($files.Count -lt 3) { continue }
+        $ranOnes = @($grp | Where-Object { $x = $ExecTraces[$_.Path.ToLowerInvariant()]; $x -and $x.Times.Count -gt 0 -and -not (Test-AppUpdated $_.Path) })
+        if ($ranOnes.Count -eq 0) { continue }
+        $w = $grp[0].When
+        $near = @($FiveMSessions | Where-Object { $w -ge $_.Start -and $w -le $_.End.AddMinutes(120) }).Count -gt 0
+        Add-Finding $(if ($near) { 'HIGH' } else { 'MEDIUM' }) 'Anti-forensic' "Stergere in rafala: $($files.Count) executabile in 2 minute" ("La {0:yyyy-MM-dd HH:mm} au disparut {1} executabile/scripturi din locatii ale userului, printre ele programe care rulasera ({2}).{3} Asa arata curatenia facuta de un destruct." -f $w, $files.Count, (@($ranOnes | ForEach-Object { $_.Name } | Select-Object -Unique -First 4) -join ', '), $(if ($near) { ' S-a intamplat in timpul sau imediat dupa o sesiune FiveM.' } else { '' })) (@($files | Select-Object -First 12) -join "`n") $w
+        $sdStats.bursts++
+    }
+
+    # ---- 5. Windows logs switched off or shrunk (all are on, with 20 MB, by default)
+    foreach ($ln in 'System', 'Security', 'Application', 'Microsoft-Windows-PowerShell/Operational', 'Microsoft-Windows-Partition/Diagnostic', 'Microsoft-Windows-Kernel-PnP/Configuration') {
+        try {
+            $li = Get-WinEvent -ListLog $ln -ErrorAction Stop
+            if (-not $li.IsEnabled) { Add-Finding HIGH 'Anti-forensic' "Jurnal Windows dezactivat: $ln" 'Jurnalul este pornit implicit in Windows; cineva l-a oprit (wevtutil sl /e:false) ca sa nu mai inregistreze nimic.' $ln }
+            elseif ($ln -in 'System', 'Security', 'Application' -and $li.MaximumSizeInBytes -lt 1MB) { Add-Finding MEDIUM 'Anti-forensic' "Jurnal Windows micsorat: $ln" ("Marime maxima {0:N0} KB (implicit 20 MB): evenimentele vechi se pierd aproape imediat." -f ($li.MaximumSizeInBytes / 1KB)) $ln }
+        } catch { }
+    }
+    try { Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4719; StartTime = $Since } -MaxEvents 20 -ErrorAction Stop | Select-Object -First 2 | ForEach-Object { Add-Finding LOW 'Anti-forensic' 'Politica de audit schimbata (Security 4719)' 'Setarile de audit Windows au fost modificate: pot opri inregistrarea proceselor si a accesului la fisiere. Pe PC-uri de firma o face si Group Policy.' 'Security 4719' $_.TimeCreated } } catch { }
+
+    # ---- 6. Standby-memory purge right after playing (clears what closed programs left in RAM)
+    foreach ($tr in $ExecTraces.Values) {
+        if ($tr.Name -notmatch '(?i)^(EmptyStandbyList|RAMMap(64)?|memreduct|ISLC|Intelligent standby list cleaner[^\\]*)\.exe$') { continue }
+        $hit = @($tr.Times | Where-Object { $tm = $_; @($FiveMSessions | Where-Object { $tm -ge $_.End.AddMinutes(-5) -and $tm -le $_.End.AddMinutes(60) }).Count -gt 0 })
+        if ($hit.Count) { Add-Finding LOW 'Anti-forensic' "Curatare de memorie dupa FiveM: $($tr.Name)" 'Programul goleste memoria standby, unde raman bucati din programele inchise. Unele destruct-uri il folosesc dupa joc; e si un utilitar folosit legitim pentru FPS.' $tr.Path ($hit | Sort-Object -Descending | Select-Object -First 1) }
+    }
+    Add-Finding INFO 'Anti-forensic' 'Self-destruct si jurnale analizate' ("Sysmon: {0}{1}. Auto-stergeri gasite: {2}. Stergeri in rafala: {3}. {4} stergeri de fisiere executabile in jurnalul NTFS." -f $sdStats.sysmon, $(if ($sdStats.sysEvents) { " ($($sdStats.sysEvents) evenimente citite)" } else { '' }), $sdStats.selfdel, $sdStats.bursts, $UsnDelList.Count)
+}
+
 Invoke-Section 'Corelare urme de executie (toate sursele)' {
     # Merge name-only traces (DPS) into full-path traces with the same file name
     $byName = @{}
@@ -3625,40 +3805,181 @@ $reasons = @($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' -and $_.C
     Sort-Object @{ Expression = { $order[$_.Severity] } } | Select-Object -First 6 |
     ForEach-Object { [pscustomobject]@{ id = $_.Id; severity = $_.Severity; category = $_.Category; title = $_.Title } })
 
-# Staff checklist: concrete things to ask during the screenshare, derived from the evidence
+# Staff checklist, with the manual review done automatically: whatever staff would open on the
+# screenshare (file location, Recycle Bin, Protection history, FiveM.app, hidden devices, why the PC
+# restarted) is read here and its result written next to the item. Only what software cannot see
+# stays manual: the camera on the case, a local screenshot over the game, the seal in the console.
+Write-Step 'Review automat (checklist)'
 $checklist = New-Object System.Collections.Generic.List[object]
-function Add-Check([string]$Text, [string]$Ref = '') {
+function Add-Check([string]$Text, [string]$Ref = '', $Auto = $null) {
     foreach ($c in $checklist) { if ($c.text -eq $Text) { return } }
-    if ($checklist.Count -lt 24 -or $Text -like 'DMA*' -or $Text -like 'Compara sigiliul*') { $checklist.Add([pscustomobject]@{ text = $Text; ref = $Ref }) }
+    if ($checklist.Count -lt 24 -or $Text -like 'DMA*' -or $Text -like 'Compara sigiliul*') {
+        $checklist.Add([pscustomobject]@{ text = $Text; ref = $Ref
+                auto = $(if ($Auto) { Hide-Personal $Auto.text } else { '' }); state = $(if ($Auto) { $Auto.state } else { 'manual' }) })
+    }
 }
+function New-Auto([string]$State, [string]$Text) { [pscustomobject]@{ state = $State; text = $Text } }
 function Get-Subject([string]$Title) { $ix = $Title.LastIndexOf(': '); if ($ix -ge 0) { $Title.Substring($ix + 2) } else { $Title } }
+function Get-RealPath([string]$Shown) { $pf = Split-Path $env:USERPROFILE -Leaf; ((($Shown -replace '(?i)\\Users\\<user>', "\Users\$pf") -replace '<user>', $env:USERNAME) -replace '<pc>', $env:COMPUTERNAME).Trim() }
+function Get-SessionWord([datetime]$When) {
+    foreach ($s in $FiveMSessions) {
+        if ($When -ge $s.Start -and $When -le $s.End) { return ' - IN TIMPUL unei sesiuni FiveM' }
+        if ($When -gt $s.End -and ($When - $s.End).TotalMinutes -le 60) { return (' - la {0:N0} min DUPA o sesiune FiveM' -f ($When - $s.End).TotalMinutes) }
+    }
+    ''
+}
+# What staff would see opening the file's location: state, signature, hash, origin, neighbours
+function Get-FileFacts([string]$Shown) {
+    $p = Get-RealPath $Shown
+    if ($p -notmatch '^[A-Za-z]:\\') { return $null }
+    $leaf = Split-Path $p -Leaf
+    $parts = New-Object System.Collections.Generic.List[string]
+    $state = 'info'; $refTime = $null
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        $fi = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue; $refTime = $fi.LastWriteTime
+        $sg = Get-Signer $p
+        $parts.Add(('Fisierul exista ({0}, creat {1:yyyy-MM-dd HH:mm}, modificat {2:yyyy-MM-dd HH:mm})' -f $(if ($fi.Length -lt 1KB) { "$($fi.Length) B" } else { '{0:N0} KB' -f ($fi.Length / 1KB) }), $fi.CreationTime, $fi.LastWriteTime))
+        if ($sg.Status -eq 'Valid') { $parts.Add("semnat de $($sg.Signer)"); if (Test-TrustedSigner $sg) { $state = 'ok' } }
+        else { $parts.Add("NESEMNAT ($($sg.Status))"); $state = 'warn' }
+        $hs = Get-FileHashes $p
+        if ($hs) {
+            $parts.Add("sha1=$($hs.sha1)")
+            if ($KnownHashes.ContainsKey($hs.sha1) -or $KnownHashes.ContainsKey($hs.sha256)) { $parts.Add('HASH DE CHEAT CUNOSCUT'); $state = 'warn' }
+            elseif ($LegitHashes.ContainsKey($hs.sha1)) { $parts.Add('marcat legit de staff'); $state = 'ok' }
+        }
+        try {
+            $zi = Get-Content -LiteralPath $p -Stream Zone.Identifier -ErrorAction Stop
+            $hu = ($zi | Where-Object { $_ -match '^(HostUrl|ReferrerUrl)=' } | Select-Object -First 1) -replace '^\w+=', ''
+            $hn = ''; try { $hn = ([uri]$hu).Host } catch { }
+            $parts.Add($(if ($hn) { "descarcat de pe $hn" } else { 'descarcat de pe internet (fara adresa)' }))
+        } catch { }
+    } else {
+        $state = 'warn'
+        $lk = $leaf.ToLowerInvariant()
+        $rb = @($RecycleItems | Where-Object { (Split-Path $_.Name -Leaf) -eq $leaf } | Sort-Object Deleted -Descending | Select-Object -First 1)
+        $refTime = if ($rb.Count) { $rb[0].Deleted } elseif ($UsnDeleted.ContainsKey($lk)) { $UsnDeleted[$lk] } else { $null }
+        if ($rb.Count) { $parts.Add(('Fisierul NU mai e in folder: e in Recycle Bin, sters la {0:yyyy-MM-dd HH:mm}{1}' -f $rb[0].Deleted, (Get-SessionWord $rb[0].Deleted))) }
+        elseif ($UsnDeleted.ContainsKey($lk)) { $parts.Add(('Fisierul NU mai exista: sters la {0:yyyy-MM-dd HH:mm} (jurnal NTFS){1}, nu e in Recycle Bin (sters definitiv)' -f $UsnDeleted[$lk], (Get-SessionWord $UsnDeleted[$lk]))) }
+        else { $parts.Add('Fisierul NU mai exista si nu apare ca sters in perioada: mutat, redenumit sau pe un stick scos') }
+        $tr = $ExecTraces[$p.ToLowerInvariant()]
+        if ($tr -and $tr.Sha1) { $parts.Add("sha1 din Amcache=$($tr.Sha1)") }
+    }
+    # the rest of the folder: other executables next to it (a loader rarely comes alone)
+    $dir = Split-Path $p -Parent
+    if ((Test-Path -LiteralPath $dir) -and $dir -notmatch '(?i)^[a-z]:\\(windows|program files)') {
+        # in a catch-all folder (Downloads, Desktop...) only what arrived the same day, installers left out
+        $broadDir = $dir -match '(?i)\\Users\\[^\\]+(\\(Downloads|Desktop|Documents|OneDrive[^\\]*))?$|\\AppData\\Local\\Temp$|^[a-z]:\\?$'
+        $nb = @(Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(exe|dll|sys|asi|ahk|lua|bat|ps1)$' -and $_.Name -ne $leaf -and (-not $broadDir -or ($refTime -and [Math]::Abs(($_.LastWriteTime - $refTime).TotalHours) -le 24 -and $_.Name -notmatch $InstallerNames)) } | Sort-Object LastWriteTime -Descending | Select-Object -First 30)
+        if ($nb.Count) {
+            $uns = @($nb | Where-Object { $_.Extension -match '(?i)^\.(exe|dll|sys)$' -and (Get-Signer $_.FullName).Status -ne 'Valid' })
+            $parts.Add(('in acelasi folder{2}: {0} alte executabile/scripturi{1}' -f $nb.Count, $(if ($uns.Count) { ', nesemnate: ' + ((@($uns | Select-Object -First 6 | ForEach-Object Name)) -join ', ') } else { ', toate semnate' }), $(if ($broadDir) { ' (aparute in aceeasi zi)' } else { '' })))
+        } else { $parts.Add($(if ($broadDir) { 'niciun alt executabil aparut in aceeasi zi in folder' } else { 'niciun alt executabil in folder' })) }
+    } elseif (-not (Test-Path -LiteralPath $dir)) { $parts.Add('nici folderul nu mai exista') }
+    New-Auto $state ($parts -join '; ')
+}
+function Get-RecycleReview {
+    $rx = '(?i)\.(exe|dll|sys|asi|ahk|lua|bat|ps1|scr|zip|rar|7z)$'
+    $items = @($RecycleItems | Where-Object { $_.Deleted -ge $Since -and $_.Name -match $rx } | Sort-Object Deleted -Descending)
+    if ($items.Count -eq 0) { return New-Auto 'ok' ('Recycle Bin citit automat: niciun executabil sau arhiva stearsa in ultimele {0} zile ({1} elemente in total in cos).' -f $LookbackDays, $RecycleItems.Count) }
+    $lines = @($items | Select-Object -First 8 | ForEach-Object { '{0} (sters {1:yyyy-MM-dd HH:mm}{2})' -f (Split-Path $_.Name -Leaf), $_.Deleted, (Get-SessionWord $_.Deleted) })
+    New-Auto 'warn' ("Recycle Bin citit automat: {0} executabile/arhive sterse in perioada: {1}{2}" -f $items.Count, ($lines -join '; '), $(if ($items.Count -gt 8) { '; ...' } else { '' }))
+}
+# a Defender resource can be a whole command line (with arguments): keep only the file name
+function Get-ResourceLeaf([string]$R) {
+    $r2 = $R -replace '^\w+:_', ''
+    if ($r2 -match '(?i)([A-Za-z]:\\[^"<>|*?]*?\.(exe|dll|sys|ps1|bat|cmd|vbs|js|jar|scr|zip|rar|7z|msi))\b') { return (Split-Path $Matches[1] -Leaf) }
+    if ($r2 -match '[\s"]') { return 'linie de comanda' }
+    Split-Path $r2 -Leaf
+}
+function Get-DefenderReview {
+    $parts = New-Object System.Collections.Generic.List[string]; $state = 'ok'
+    try {
+        $det = @(Get-MpThreatDetection -ErrorAction Stop | Where-Object { $_.InitialDetectionTime -ge $Since })
+        $names = @{}; try { Get-MpThreat -ErrorAction Stop | ForEach-Object { $names[[string]$_.ThreatID] = $_.ThreatName } } catch { }
+        if ($det.Count) {
+            $state = 'warn'
+            $parts.Add(('Protection history: {0} detectii in perioada: {1}' -f $det.Count, ((@($det | Sort-Object InitialDetectionTime -Descending | Select-Object -First 6 | ForEach-Object { '{0} {1:yyyy-MM-dd HH:mm} ({2})' -f $(if ($names[[string]$_.ThreatID]) { $names[[string]$_.ThreatID] } else { "ID $($_.ThreatID)" }), $_.InitialDetectionTime, (Get-ResourceLeaf (@($_.Resources) | Select-Object -First 1)) })) -join '; ')))
+        } else { $parts.Add('Protection history: nicio detectie in perioada') }
+    } catch { $parts.Add('Protection history nu a putut fi citit (Defender oprit sau alt antivirus)'); $state = 'info' }
+    try {
+        $pref = Get-MpPreference -ErrorAction Stop
+        $ex = @(@($pref.ExclusionPath) + @($pref.ExclusionProcess) | Where-Object { $_ -and $_ -notmatch '^N/A' })
+        $userEx = @($ex | Where-Object { Test-UserWritablePath $_ })
+        if ($ex.Count) { $parts.Add(('Exclusions: {0} ({1})' -f $ex.Count, ((@($ex | Select-Object -First 6)) -join '; '))); if ($userEx.Count) { $state = 'warn' } }
+        else { $parts.Add('Exclusions: niciuna') }
+    } catch { }
+    New-Auto $state ($parts -join '. ')
+}
+function Get-FiveMAppReview {
+    if ($FiveMApps.Count -eq 0) { return New-Auto 'info' 'FiveM.app nu a fost gasit pe acest PC.' }
+    $parts = New-Object System.Collections.Generic.List[string]; $state = 'ok'
+    foreach ($app in $FiveMApps) {
+        $pl = @(Get-ChildItem -LiteralPath (Join-Path $app 'plugins') -Recurse -File -Force -ErrorAction SilentlyContinue)
+        $code = @($pl | Where-Object { $_.Extension -match '(?i)^\.(dll|asi|lua)$' })
+        $mods = @(Get-ChildItem -LiteralPath (Join-Path $app 'mods') -Recurse -File -Force -ErrorAction SilentlyContinue)
+        $root = @(Get-ChildItem -LiteralPath $app -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -match '(?i)^\.(dll|asi)$' })
+        if ($code.Count) { $state = 'warn' }
+        $parts.Add(('plugins: {0} fisiere{1}; mods: {2} fisiere{3}; DLL/ASI in radacina: {4}' -f $pl.Count, $(if ($code.Count) { ' (cod: ' + ((@($code | Select-Object -First 6 | ForEach-Object { '{0} {1}' -f $_.Name, $(if ((Get-Signer $_.FullName).Status -eq 'Valid') { 'semnat' } else { 'nesemnat' }) })) -join ', ') + ')' } else { '' }), $mods.Count, $(if ($mods.Count) { ' (' + ((@($mods | Select-Object -First 4 | ForEach-Object Name)) -join ', ') + ')' } else { '' }), $(if ($root.Count) { (@($root | ForEach-Object Name)) -join ', ' } else { 'doar ale jocului' })))
+    }
+    New-Auto $state ('FiveM.app citit automat: ' + ($parts -join ' | '))
+}
+function Get-DeviceReview {
+    # Device Manager with "Show hidden devices": every PCI device, present or removed
+    $all = @(); try { $all = @(Get-PnpDevice -ErrorAction Stop | Where-Object { $_.InstanceId -match '^PCI\\' }) } catch { }
+    $gone = @($all | Where-Object { -not $_.Present }).Count
+    $hw = @($Findings | Where-Object { $_.Category -eq 'Hardware' -and $_.Severity -in 'HIGH', 'MEDIUM' })
+    New-Auto $(if ($hw.Count) { 'warn' } else { 'ok' }) ('Dispozitive PCI citite automat (inclusiv cele ascunse): {0} in total, {1} scoase/ascunse. {2}' -f $all.Count, $gone, $(if ($hw.Count) { 'Suspecte: ' + ((@($hw | Select-Object -First 5 | ForEach-Object Title)) -join '; ') } else { 'Niciun dispozitiv suspect.' }))
+}
+function Get-RestartReview {
+    $parts = New-Object System.Collections.Generic.List[string]; $state = 'info'
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1074; StartTime = $BootTime.AddHours(-2) } -MaxEvents 5 -ErrorAction Stop | Select-Object -First 1
+        if ($ev -and $ev.Properties.Count -ge 5) {
+            $proc = Split-Path ([string]$ev.Properties[0].Value -replace '\s*\(.*$', '') -Leaf
+            $parts.Add(('{0} cerut la {1:HH:mm} de {2}, motiv: {3}' -f [string]$ev.Properties[4].Value, $ev.TimeCreated, $proc, [string]$ev.Properties[2].Value))
+            if ($proc -notmatch '(?i)^(explorer|winlogon|shutdown|wininit|TrustedInstaller|MoUsoCoreWorker|svchost|usoclient|wuauclt|StartMenuExperienceHost|ShellExperienceHost|ShellHost)\.exe$') { $state = 'warn'; $parts.Add('restartul a fost cerut de un program, nu din meniul Start') }
+        }
+    } catch { }
+    try {
+        $kp = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; Id = 41; StartTime = $BootTime.AddMinutes(-5) } -MaxEvents 1 -ErrorAction Stop
+        if ($kp) { $parts.Add('oprire BRUSCA (Kernel-Power 41): PC-ul nu s-a inchis normal - buton de reset, cadere de curent sau crash'); $state = 'warn' }
+    } catch { }
+    if ($parts.Count -eq 0) { $parts.Add('nu s-a gasit cine a cerut restartul') }
+    New-Auto $state ('Citit automat din jurnalul System: ' + ($parts -join '; '))
+}
+
 if (-not $isAdmin) { Add-Check 'Reia verificarea ca Administrator (Win+R, comanda, Ctrl+Shift+Enter). Fara admin rezultatul nu e valid.' }
 if ($FiveMPids.Count -eq 0) { Add-Check 'Cere jucatorului sa porneasca FiveM, sa intre pe server si reia verificarea (overlay-uri, handle-uri si DLL-uri din joc).' }
-if ($upMin -ge 0 -and $upMin -lt 30) { Add-Check "Intreaba de ce a fost repornit PC-ul acum $upMin minute, chiar inainte de verificare." }
+if ($upMin -ge 0 -and $upMin -lt 30 -and $BootTime) { Add-Check "PC repornit acum $upMin minute, chiar inainte de verificare." '' (Get-RestartReview) }
+$autoDone = @{}
 foreach ($f in ($sorted | Where-Object { $_.Severity -in 'HIGH', 'MEDIUM' })) {
     $subj = Get-Subject $f.Title
-    $path = ($f.Evidence -split '\s\|+\s')[0]
-    $isPath = $path -match '^[A-Za-z]:\\'
+    $path = ((($f.Evidence -split '\r?\n')[0]) -split '\s\|+\s')[0].Trim()
+    $isPath = $path -match '^[A-Za-z]:\\[^"|?*]+$'   # <user> / <pc> are the masked names
+    $facts = $null
+    if ($isPath -and $f.Category -in 'Extern', 'Proces', 'Unload', 'Injectie', 'Crash', 'Executie', 'Stergere', 'Fisiere', 'GTA', 'Kernel', 'USB', 'Anti-forensic') {
+        $pk = $path.ToLowerInvariant()
+        if (-not $autoDone.ContainsKey($pk)) { try { $autoDone[$pk] = Get-FileFacts $path } catch { $autoDone[$pk] = $null } }
+        $facts = $autoDone[$pk]
+    }
     switch ($f.Category) {
-        'Extern' { Add-Check "Task Manager > Details > $subj > click dreapta > Open file location. Cere explicatie: programul are acces la memoria FiveM." $f.Id }
+        'Extern' { Add-Check "Program cu acces la memoria FiveM: $subj." $f.Id $facts }
         'Overlay' { Add-Check "Cere un screenshot local (Win+Shift+S) peste joc si compara-l cu stream-ul: o fereastra stream-proof apare doar local ($subj)." $f.Id }
-        'Unload' { Add-Check "Intreaba ce este ${subj}: a fost incarcat in proces si apoi scos (unload)." $f.Id }
-        'Injectie' { Add-Check "Intreaba de DLL-ul $subj gasit in procesul jocului sau al unui overlay." $f.Id }
-        'Crash' { Add-Check "Intreaba de $subj, prezent in joc la un crash." $f.Id }
-        'Executie' {
-            if ($isPath -and (Test-Path -LiteralPath (Split-Path ($path -replace '<user>', $env:USERNAME) -Parent))) { Add-Check "Cere deschiderea folderului $(Split-Path $path -Parent) in Explorer si arata $subj." $f.Id }
-            else { Add-Check "Intreaba ce era $subj si de ce nu mai exista$(if ($f.When) { " (ultima urma: $($f.When))" })." $f.Id }
-        }
-        'Stergere' { Add-Check "Intreaba de fisierul sters $subj$(if ($f.When) { " ($($f.When))" })." $f.Id }
+        'Unload' { Add-Check "${subj}: incarcat in proces si apoi scos (unload)." $f.Id $facts }
+        'Injectie' { Add-Check "DLL-ul $subj gasit in procesul jocului sau al unui overlay." $f.Id $facts }
+        'Crash' { Add-Check "$subj, prezent in joc la un crash." $f.Id $facts }
+        'Executie' { Add-Check "Program rulat: $subj$(if ($f.When) { " (ultima urma: $($f.When))" })." $f.Id $facts }
+        'Stergere' { Add-Check "Fisier sters: $subj$(if ($f.When) { " ($($f.When))" })." $f.Id $facts }
         'Retea' { Add-Check "Intreaba de site-ul $subj, accesat de pe acest PC." $f.Id }
-        'Anti-forensic' { Add-Check "Intreaba de ce: $($f.Title)." $f.Id }
-        'Defender' { Add-Check 'Cere deschiderea Windows Security > Protection history (si Exclusions) si verifica intrarile.' $f.Id }
-        'Kernel' { Add-Check "Cere explicatie pentru: $($f.Title)." $f.Id }
-        'Proces' { Add-Check "Task Manager > Details: cere deschiderea locatiei pentru $subj." $f.Id }
-        'Fisiere' { Add-Check "Cere deschiderea folderului $(Split-Path $path -Parent) si arata $subj." $f.Id }
-        'FiveM' { Add-Check 'Cere deschiderea folderului FiveM.app (plugins, mods, fisierele din radacina) si verifica continutul.' $f.Id }
-        'Hardware' { Add-Check "Cere Device Manager si identificarea dispozitivului: $subj." $f.Id }
-        'GTA' { Add-Check "Cere deschiderea folderului GTA V si verifica fisierul $subj (data modificarii, de unde provine)." $f.Id }
+        'Anti-forensic' { Add-Check "Intreaba de ce: $($f.Title)." $f.Id $facts }
+        'Defender' { Add-Check 'Windows Security > Protection history si Exclusions.' $f.Id (Get-DefenderReview) }
+        'Kernel' { Add-Check "Cere explicatie pentru: $($f.Title)." $f.Id $facts }
+        'Proces' { Add-Check "Proces suspect: $subj." $f.Id $facts }
+        'Fisiere' { Add-Check $(if ($isPath) { "Fisier: $subj." } else { "$($f.Title)." }) $f.Id $facts }
+        'USB' { Add-Check "Drive extern: $subj." $f.Id $facts }
+        'FiveM' { Add-Check 'Folderul FiveM.app (plugins, mods, fisierele din radacina).' $f.Id (Get-FiveMAppReview) }
+        'Hardware' { Add-Check "Dispozitiv: $subj." $f.Id (Get-DeviceReview) }
+        'GTA' { Add-Check "Fisier in folderul GTA V: $subj." $f.Id $facts }
     }
 }
 # DMA: software can only point at it; the proof is physical
@@ -3666,10 +3987,13 @@ $dmaSigns = @($Findings | Where-Object { $_.Category -eq 'Hardware' -and $_.Seve
 if ($dmaSigns.Count -gt 0) {
     Add-Check "DMA ($($dmaSigns.Count) semne): cere camera pe carcasa DESCHISA - toate sloturile PCIe si M.2; o placa necunoscuta (de obicei verde/neagra, cu port USB-C) = placa DMA."
     Add-Check 'DMA: cere sa arate spatele PC-ului - un cablu USB-C/USB care pleaca spre ALT calculator, sau un cablu HDMI/DP care trece printr-o cutie intermediara (fuser) inainte de monitor.'
-    Add-Check 'DMA: Device Manager > View > Show hidden devices > Network adapters, Sound, System devices, Storage controllers: cere explicatie pentru orice placa pe care nu o recunoaste.'
+    Add-Check 'DMA: dispozitive ascunse din Device Manager.' '' (Get-DeviceReview)
 }
-Add-Check 'Cere deschiderea Recycle Bin, sortat dupa data stergerii, si verifica executabilele/arhivele recente.'
+Add-Check 'Recycle Bin: executabile si arhive sterse recent.' '' (Get-RecycleReview)
+if (@($checklist | Where-Object { $_.text -like 'Windows Security*' }).Count -eq 0) { Add-Check 'Windows Security > Protection history si Exclusions.' '' (Get-DefenderReview) }
+if (@($checklist | Where-Object { $_.text -like 'Folderul FiveM.app*' }).Count -eq 0) { Add-Check 'Folderul FiveM.app (plugins, mods, fisierele din radacina).' '' (Get-FiveMAppReview) }
 Add-Check 'Compara sigiliul din consola cu cel din raportul primit (sectiunea Integritate).'
+$autoStats = @{ auto = @($checklist | Where-Object { $_.state -ne 'manual' }).Count; warn = @($checklist | Where-Object { $_.state -eq 'warn' }).Count; manual = @($checklist | Where-Object { $_.state -eq 'manual' }).Count }
 
 # Timeline: dated findings + system events
 $timeline = New-Object System.Collections.Generic.List[object]
@@ -3820,6 +4144,13 @@ tr.day td{background:var(--surface);color:var(--muted);font-family:var(--mono);f
 .checks input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--ok)}
 .checks label{cursor:pointer}
 .checks li.done label{color:var(--faint);text-decoration:line-through}
+.checks .auto{display:block;margin-top:5px;padding:6px 9px;border-left:3px solid var(--line2);background:var(--surface);font-size:12.5px;line-height:1.5;color:var(--muted);word-break:break-word;text-decoration:none}
+.checks .auto b{font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;margin-right:6px}
+.checks .auto.warn{border-left-color:var(--high)}.checks .auto.warn b{color:var(--high)}
+.checks .auto.ok{border-left-color:var(--ok)}.checks .auto.ok b{color:var(--ok)}
+.checks .auto.info b{color:var(--faint)}
+.checks .manual{display:inline-block;margin-top:4px;font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;color:var(--med)}
+.autosum{margin:0 0 10px;color:var(--muted);font-size:13px}
 .progress{font-family:var(--mono)}
 /* filters */
 .filters{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
@@ -4007,13 +4338,23 @@ tt.appendChild(tb);s4.appendChild(tt);
 
 /* 05 checklist */
 var ck=arr(C.checklist);
-var s5=section("checklist","Checklist screenshare");
+var s5=section("checklist","Checklist screenshare + review automat");
 var prog=el("span",{cls:"aside progress"});s5.querySelector(".sh").appendChild(prog);
 var ol=el("ol",{cls:"checks"});
 function updProg(){var all=ol.querySelectorAll("input").length,done=ol.querySelectorAll("input:checked").length;prog.textContent=done+"/"+all+" verificate";}
-ck.forEach(function(c,ix){var id="ck"+ix;var cb=el("input",{type:"checkbox",id:id});
-  var li=el("li",null,[cb,el("label",{"for":id,text:c.text}),c.ref?refLink(c.ref):el("span")]);
+var nAuto=0,nWarn=0,nMan=0;
+ck.forEach(function(c,ix){var id="ck"+ix;var cb=el("input",{type:"checkbox",id:id});var st=c.state||"manual";
+  var body=el("div",null,[el("label",{"for":id,text:c.text})]);
+  if(c.auto){nAuto++;if(st==="warn")nWarn++;
+    var lab={warn:"VERIFICAT AUTOMAT - SUSPECT",ok:"VERIFICAT AUTOMAT - OK",info:"VERIFICAT AUTOMAT"}[st]||"VERIFICAT AUTOMAT";
+    var a=el("span",{cls:"auto "+st},[el("b",{text:lab}),document.createTextNode(c.auto)]);
+    body.appendChild(a);
+    var hs=(c.auto.match(/\b[0-9a-f]{40}\b/gi)||[]).slice(0,2);hs.forEach(function(h){a.appendChild(document.createTextNode(" "));a.appendChild(vtLink(h));});
+  }else{nMan++;body.appendChild(el("span",{cls:"manual",text:"DOAR MANUAL (pe screenshare)"}));}
+  var li=el("li",null,[cb,body,c.ref?refLink(c.ref):el("span")]);
+  if(st==="ok"){cb.checked=true;li.classList.add("done");}
   cb.addEventListener("change",function(){li.classList.toggle("done",cb.checked);updProg();});ol.appendChild(li);});
+if(ck.length)s5.appendChild(el("p",{cls:"autosum",text:nAuto+" puncte verificate automat de script ("+nWarn+" suspecte, restul fara probleme sau doar informative); "+nMan+" raman de facut manual pe screenshare."}));
 s5.appendChild(ol);updProg();
 
 /* 06 all findings */
