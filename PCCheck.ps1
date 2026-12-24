@@ -1081,6 +1081,17 @@ function Add-Finding {
         })
 }
 
+# ---- Behavioural confidence: weak signals on ONE live process, fused into a verdict ----
+# A custom cheat with no known hash still behaves like one: unsigned, in a user folder, holding a
+# handle to the game, running code with no file behind it. Any single sign may be innocent; several
+# on the SAME process are not. Sections call Add-Signal; a late section fuses them per PID.
+$ProcSignals = @{}
+function Add-Signal([int]$ProcId, [int]$Weight, [string]$Label) {
+    if ($ProcId -le 4 -or $Weight -le 0 -or -not $Label) { return }
+    if (-not $script:ProcSignals.ContainsKey($ProcId)) { $script:ProcSignals[$ProcId] = New-Object System.Collections.Generic.List[object] }
+    $script:ProcSignals[$ProcId].Add([pscustomobject]@{ W = $Weight; Label = $Label })
+}
+
 function Get-Signer([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return [pscustomobject]@{ Status = 'NoPath'; Signer = '' } }
     $key = $Path.ToLowerInvariant()
@@ -1970,22 +1981,27 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
         if ($kw) {
             Add-Finding $kw.Severity 'Proces' "Proces activ: $name" "Potrivire '$($kw.Word)' ($($kw.Kind))." $path
             $MemSuspectPids[$p.ProcessId] = "nume de cheat ('$($kw.Word)')"
+            Add-Signal $p.ProcessId 5 "nume/potrivire de cheat ('$($kw.Word)')"
         } elseif ($kwMeta) {
             Add-Finding 'HIGH' 'Proces' "Program redenumit: $name" "Metadatele fisierului indica '$($kwMeta.Word)' ($($kwMeta.Kind)) dar procesul are alt nume." "$path | $meta"
             $MemSuspectPids[$p.ProcessId] = 'program redenumit (metadate de cheat)'
+            Add-Signal $p.ProcessId 5 "redenumit (metadate de cheat: '$($kwMeta.Word)')"
         }
         if ($path -and $path -match '^[A-Za-z]:\\' -and -not (Test-Path -LiteralPath $path)) {
             Add-Finding HIGH 'Proces' "Proces care ruleaza dintr-un fisier STERS: $name" 'Executabilul a fost sters de pe disc in timp ce programul ruleaza (tehnica de ascundere a loaderelor).' $path
             $MemSuspectPids[$p.ProcessId] = 'ruleaza dintr-un fisier sters'
+            Add-Signal $p.ProcessId 4 'ruleaza dintr-un fisier sters de pe disc'
         }
         $imp = Test-Impersonation $path
         if ($imp -and $imp.Basis -eq 'semnatura' -and $imp.App -ne 'Windows') {
             Add-Finding $(if ($imp.MetaOk) { 'MEDIUM' } else { 'HIGH' }) 'Proces' "Program deghizat activ: $name nu este $($imp.App)" "Procesul poarta numele lui $($imp.App), dar fisierul NU este semnat de producatorul lui ($($imp.Got)). Loaderele de cheat-uri sunt redenumite asa ca sa para programe legitime." $path
             $MemSuspectPids[$p.ProcessId] = "deghizat in $($imp.App)"
+            Add-Signal $p.ProcessId 3 "deghizat in $($imp.App)"
         }
         if ($sysNames -contains $name.ToLowerInvariant() -and $path -and $path -notmatch '(?i)^[a-z]:\\windows\\') {
             Add-Finding HIGH 'Proces' "Proces care imita un proces Windows: $name" 'Ruleaza din afara folderului Windows.' $path
             $MemSuspectPids[$p.ProcessId] = 'imita un proces Windows'
+            Add-Signal $p.ProcessId 4 'imita un proces Windows din afara folderului Windows'
         }
         if (-not $kw -and -not $kwMeta -and $path -and (Test-UserWritablePath $path)) {
             $sig = Get-Signer $path
@@ -1993,6 +2009,7 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
             elseif ($sig.Status -ne 'Valid') {
                 Add-Finding LOW 'Proces' "Proces nesemnat din folder de user: $name" "Semnatura: $($sig.Status). De verificat manual." $path
                 $MemSuspectPids[$p.ProcessId] = 'nesemnat, din folder de user'
+                Add-Signal $p.ProcessId 2 'nesemnat, ruleaza din folder de user'
             }
         }
     }
@@ -2088,6 +2105,8 @@ Invoke-Section 'Programe cu acces la memoria FiveM (cheat-uri externe)' {
         $sev = if (-not $opath -or $sig.Status -ne 'Valid' -or $isScript -or ($acc -band 0x20) -or (Find-Keyword "$oname $opath")) { 'HIGH' } else { 'MEDIUM' }
         Add-Finding $sev 'Extern' "Program cu acces la memoria FiveM: $oname (PID $owner)" ("Tine un handle deschis catre joc cu drepturi: {0}. Asa functioneaza un cheat extern (ESP/aimbot citit direct din memorie). Semnatura: {1} {2}" -f ($rights -join ', '), $sig.Status, $sig.Signer) ("{0} | access=0x{1:X}" -f $opath, $acc)
         $MemSuspectPids[$owner] = "tine handle catre memoria jocului ($oname)"
+        $wrGame = ($acc -band 0x28) -ne 0   # VM_WRITE / CREATE_THREAD
+        Add-Signal $owner $(if ($wrGame) { 5 } else { 4 }) ("tine handle catre memoria jocului ({0})" -f ($rights -join ', '))
     }
     if ($trustedOwners.Count -gt 0) {
         Add-Finding INFO 'Extern' 'Aplicatii semnate cu handle catre FiveM' 'Normal pentru antivirus, Discord, Steam, NVIDIA, overlay-uri.' (($trustedOwners | Sort-Object) -join "`n")
@@ -2147,9 +2166,11 @@ Invoke-Section 'DLL-uri injectate (FiveM, NVIDIA, Medal, OBS, Discord, Steam)' {
             $sig = if ($kw -or $inRoot) { $null } else { Get-Signer $f }
             if ($kw) {
                 Add-Finding HIGH 'Injectie' "DLL suspect in $($p.Name): $($m.ModuleName)" "Potrivire '$($kw.Word)'." $f
+                Add-Signal ([int]$p.ProcessId) 5 "DLL de cheat incarcat: $($m.ModuleName) ('$($kw.Word)')"
             } elseif (-not $inRoot -and $sig.Status -ne 'Valid') {
                 $why = if ($t.Kind -eq 'FiveM') { 'DLL nesemnat incarcat in procesul jocului din afara folderului FiveM/GTA.' } else { 'DLL nesemnat incarcat intr-o aplicatie legit de overlay/inregistrare: metoda tipica de hijack al overlay-ului (desenare ESP prin NVIDIA/Medal/OBS/Discord).' }
                 Add-Finding HIGH 'Injectie' "DLL nesemnat in $($p.Name): $($m.ModuleName)" $why "$f | semnatura: $($sig.Status)"
+                Add-Signal ([int]$p.ProcessId) 4 "DLL nesemnat injectat: $($m.ModuleName)"
             } elseif (-not $inRoot -and -not (Test-TrustedSigner $sig) -and $t.Kind -eq 'FiveM') {
                 Add-Finding LOW 'Injectie' "DLL semnat de terti in FiveM: $($m.ModuleName)" "Semnat de: $($sig.Signer). De obicei overlay-uri (RTSS, etc.)." $f
             }
@@ -2190,8 +2211,38 @@ Invoke-Section 'Cod injectat in memorie (doar procese deja suspecte, fara dump)'
         if ($privExec -gt 0) { $what += "$privExec regiuni executabile fara fisier pe disc ($privKb KB, cea mai mare $bigKb KB)" }
         if ($rwx -gt 0) { $what += "$rwx regiuni scriabile+executabile (RWX)" }
         Add-Finding $sev 'Injectie' "Cod in memorie fara fisier in $pname" ("Procesul e deja suspect ($reason), iar in memoria lui exista cod care nu vine din niciun fisier de pe disc: {0}. Asa arata un cheat manual-mapat (fara DLL pe disc). Nu s-a citit continutul memoriei, doar structura ei." -f ($what -join '; ')) ("$ppath | $totThr thread-uri total; exemple regiuni: $smp")
+        if ($injThr -gt 0) { Add-Signal ([int]$pid0) 4 "$injThr thread-uri pornite din memorie fara fisier" }
+        elseif ($privExec -gt 0 -or $rwx -gt 0) { Add-Signal ([int]$pid0) 1 'regiuni executabile anonime / RWX in memorie' }
     }
     Add-Finding INFO 'Injectie' 'Cod injectat in memorie analizat' ("Scanate {0} procese deja suspecte (regiuni executabile fara fisier, RWX, thread-uri injectate - doar structura, fara continut). Jocul nu este scanat aici, ca sa nu existe risc de ban." -f $scanned)
+}
+
+# ============================================================================
+#  5c. BEHAVIOURAL SCORE - fuse the weak signals gathered on each live process.
+#  Catches a custom cheat that matches no hash/keyword but still behaves like one:
+#  several independent signs on the SAME process add up to a verdict.
+# ============================================================================
+Invoke-Section 'Scor comportamental per proces (semnale cumulate)' {
+    $rows = @()
+    foreach ($pid0 in @($ProcSignals.Keys)) {
+        $sigs = $ProcSignals[$pid0]
+        if ($sigs.Count -lt 2) { continue }   # a single sign is already its own finding; fuse only combinations
+        $total = 0; foreach ($s in $sigs) { $total += [int]$s.W }
+        if ($total -lt 4) { continue }
+        $pp = $ProcById[[int]$pid0]
+        $rows += [pscustomobject]@{
+            Pid = [int]$pid0
+            Name = $(if ($pp) { $pp.Name } else { "PID $pid0" })
+            Path = $(if ($pp) { [string]$pp.ExecutablePath } else { '' })
+            Total = $total
+            Labels = (($sigs | ForEach-Object { "+$($_.W) $($_.Label)" }) -join '; ')
+        }
+    }
+    foreach ($r in @($rows | Sort-Object Total -Descending)) {
+        $sev = if ($r.Total -ge 6) { 'HIGH' } else { 'MEDIUM' }
+        Add-Finding $sev 'Scor' "Profil de risc: $($r.Name) (scor $($r.Total))" ("Mai multe semne de cheat pe ACELASI proces, chiar daca niciunul singur nu e dovada: $($r.Labels). Cu cat scorul e mai mare, cu atat e mai probabil un cheat - inclusiv unul custom, fara semnatura cunoscuta.") ("$($r.Path) | PID $($r.Pid) | scor $($r.Total)")
+    }
+    Add-Finding INFO 'Scor' 'Scor comportamental calculat' ("{0} procese active au adunat cel putin doua semne. Scorul fuzioneaza semnalele slabe (nesemnat, folder de user, handle pe joc, DLL injectat, cod anonim in memorie) ca sa prinda si cheat-urile custom." -f $rows.Count)
 }
 
 # ============================================================================
@@ -3256,7 +3307,7 @@ Invoke-Section 'Self-destruct, Sysmon si jurnale dezactivate' {
     if ($sysInfo -and $sysInfo.RecordCount -gt 0) {
         $nSelf = 0; $nAcc = 0
         try {
-            $xp = "*[System[(EventID=1 or EventID=8 or EventID=10 or EventID=23 or EventID=26) and TimeCreated[@SystemTime>='$($Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))']]]"
+            $xp = "*[System[(EventID=1 or EventID=8 or EventID=10 or EventID=23 or EventID=25 or EventID=26) and TimeCreated[@SystemTime>='$($Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'))']]]"
             Get-WinEvent -LogName $sysChan -FilterXPath $xp -MaxEvents 8000 -ErrorAction Stop | ForEach-Object {
                 $ev = $_; $sdStats.sysEvents++
                 $x = [xml]$ev.ToXml(); $d = @{}; foreach ($n in $x.Event.EventData.Data) { $d[$n.Name] = [string]$n.'#text' }
@@ -3280,6 +3331,16 @@ Invoke-Section 'Self-destruct, Sysmon si jurnale dezactivate' {
                     $nAcc++
                     $inj = $ev.Id -eq 8
                     Add-Finding $(if ($inj -or $sg.Status -ne 'Valid') { 'HIGH' } else { 'MEDIUM' }) 'Extern' "Istoric Sysmon: $(Split-Path $src -Leaf) $(if ($inj) { 'a creat un thread in FiveM' } else { 'a deschis memoria FiveM' })" ("{0} Semnatura: {1} {2}. Sysmon pastreaza evenimentul chiar daca programul a fost inchis si sters intre timp." -f $(if ($inj) { 'Thread creat din alt proces = injectie de cod.' } else { "Acces $($d['GrantedAccess']) (citire/scriere memorie)." }), $sg.Status, $sg.Signer) $src $ev.TimeCreated
+                } elseif ($ev.Id -eq 25) {
+                    # ProcessTampering: process hollowing / herpaderping - the image in memory no longer
+                    # matches the file on disk. Classic way to hide a cheat inside a legit-looking process.
+                    $img = $d['Image']; $ty = $d['Type']
+                    if ($img -and $img -notmatch '(?i)^[a-z]:\\windows\\') {
+                        $sg = Get-Signer $img
+                        Add-Finding HIGH 'Injectie' "Istoric Sysmon: proces modificat in memorie - $(Split-Path $img -Leaf)" ("Sysmon a inregistrat ca imaginea procesului din memorie nu mai corespunde fisierului de pe disc ($ty): process hollowing / herpaderping, metoda prin care un cheat se ascunde intr-un proces care pare legit. Semnatura fisierului: $($sg.Status) $($sg.Signer).") $img $ev.TimeCreated
+                        $tpid = 0; try { $tpid = [int]$d['ProcessId'] } catch { }
+                        if ($tpid -gt 4 -and $ProcById.ContainsKey($tpid)) { Add-Signal $tpid 5 'imagine modificata in memorie (hollowing, din Sysmon)' }
+                    }
                 } elseif ($ev.Id -in 23, 26) {
                     $tf = $d['TargetFilename']
                     if ($tf -match '(?i)\.(exe|dll|sys|asi|ahk|lua)$' -and $UsnDelList.Count -lt 20000) { $UsnDelList.Add([pscustomobject]@{ Name = (Split-Path $tf -Leaf); Path = $tf; When = $ev.TimeCreated }) }
@@ -4558,7 +4619,7 @@ footer{border-top:1px solid var(--line);color:var(--faint);font-size:12px;paddin
 var C=JSON.parse(document.getElementById("report-content").textContent);
 var M=JSON.parse(document.getElementById("report-meta").textContent);
 var SEV=["HIGH","MEDIUM","LOW","INFO"];
-var CAT_ORDER=["Extern","Unload","Injectie","Overlay","Executie","Stergere","Retea","Crash","Kernel","Proces","Fisiere","FiveM","Anti-forensic","Defender","Hardware","GTA","Sistem"];
+var CAT_ORDER=["Scor","Extern","Unload","Injectie","Overlay","Executie","Stergere","Retea","Crash","Kernel","Proces","Fisiere","FiveM","Anti-forensic","Defender","Hardware","GTA","Sistem"];
 var CAT_DESC={
   "Extern":"Programe care au acces la memoria jocului - modul in care functioneaza un cheat extern.",
   "Unload":"DLL-uri incarcate si scoase din proces inainte de verificare.",
@@ -4571,7 +4632,8 @@ var CAT_DESC={
   "Kernel":"Drivere si setari care permit cheat-uri la nivel de kernel.",
   "Anti-forensic":"Actiuni care sterg sau opresc urmele Windows.",
   "Defender":"Detectii, excluderi si oprirea protectiei.",
-  "Hardware":"Dispozitive folosite pentru cheat-uri DMA sau emulare de input."
+  "Hardware":"Dispozitive folosite pentru cheat-uri DMA sau emulare de input.",
+  "Scor":"Mai multe semne slabe pe acelasi proces, adunate intr-un verdict - prinde cheat-uri custom."
 };
 function el(t,a,k){var e=document.createElement(t);if(a){for(var n in a){if(a[n]==null)continue;if(n==="text")e.textContent=a[n];else if(n==="cls")e.className=a[n];else e.setAttribute(n,a[n]);}}(k||[]).forEach(function(x){if(x!=null)e.appendChild(typeof x==="string"?document.createTextNode(x):x);});return e;}
 function sev(s){return el("span",{cls:"sev "+s,text:s});}
