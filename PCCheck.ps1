@@ -368,6 +368,15 @@ namespace ReignPcCheck {
     static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, byte[] buf, IntPtr size, out IntPtr read);
     [DllImport("kernel32.dll")] static extern IntPtr VirtualQueryEx(IntPtr h, IntPtr addr, out MBI64 mbi, IntPtr len);
     [DllImport("ntdll.dll")] static extern void RtlGetUnloadEventTraceEx(out IntPtr size, out IntPtr count, out IntPtr trace);
+    [DllImport("psapi.dll", CharSet = CharSet.Unicode)] static extern uint GetMappedFileNameW(IntPtr h, IntPtr addr, StringBuilder name, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, int pid);
+    [DllImport("kernel32.dll")] static extern bool Thread32First(IntPtr snap, ref THREADENTRY32 te);
+    [DllImport("kernel32.dll")] static extern bool Thread32Next(IntPtr snap, ref THREADENTRY32 te);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenThread(uint access, bool inherit, int tid);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationThread(IntPtr h, int cls, out IntPtr info, int len, IntPtr ret);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct THREADENTRY32 { public uint dwSize, cntUsage, th32ThreadID, th32OwnerProcessID; public int tpBasePri, tpDeltaPri, dwFlags; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MBI64 {
@@ -551,6 +560,77 @@ namespace ReignPcCheck {
         }
       } finally { CloseHandle(h); }
       return list;
+    }
+
+    // ---------------- injected-code regions (metadata only, NO content read) ----------------
+    // Walks a process' address space and reports only the SHAPE of its memory: how many
+    // committed executable regions are private (not backed by any file on disk) and how many
+    // are writable+executable (RWX), plus threads whose start address sits in such memory.
+    // That is the fingerprint of manual-mapped / injected code. VirtualQueryEx and
+    // GetMappedFileName return region addresses, sizes and the backing file name - never the
+    // bytes inside. Nothing from the scanned process' memory is read or returned.
+    // Result (one string): "privExec|privExecKb|rwx|biggestKb|injThreads|totThreads|sampleAddrs"
+    public static string ScanInjected(int pid) {
+      IntPtr h = OpenProcess(0x0400, false, pid);   // PROCESS_QUERY_INFORMATION only
+      if (h == IntPtr.Zero) return null;
+      int privExec = 0, rwx = 0, injThreads = 0, totThreads = 0;
+      long privExecKb = 0, biggestKb = 0;
+      List<string> sample = new List<string>();
+      HashSet<ulong> execAnon = new HashSet<ulong>();   // start addresses of unbacked exec regions
+      try {
+        int mbiSize = Marshal.SizeOf(typeof(MBI64));
+        StringBuilder fn = new StringBuilder(260);
+        ulong addr = 0;
+        for (int guard = 0; guard < 200000; guard++) {
+          MBI64 m;
+          if (VirtualQueryEx(h, new IntPtr((long)addr), out m, new IntPtr(mbiSize)) == IntPtr.Zero) break;
+          ulong next = m.BaseAddress + m.RegionSize; if (next <= addr) break;
+          bool committed = m.State == 0x1000;
+          bool exec = (m.Protect & 0xF0) != 0 && (m.Protect & 0x100) == 0;   // any execute, not guard
+          if (committed && exec) {
+            fn.Length = 0;
+            bool backed = GetMappedFileNameW(h, new IntPtr((long)m.BaseAddress), fn, 260) != 0;
+            bool isRwx = (m.Protect & 0x40) != 0 || (m.Protect & 0x80) != 0;  // *_READWRITE / *_WRITECOPY
+            // private (not file-backed) executable, or a mapping with no file name = manual-mapped code
+            if (m.Type == 0x20000 || !backed) {
+              privExec++; long kb = (long)(m.RegionSize / 1024); privExecKb += kb; if (kb > biggestKb) biggestKb = kb;
+              execAnon.Add(m.BaseAddress);
+              if (sample.Count < 4) sample.Add("0x" + m.BaseAddress.ToString("X") + (isRwx ? "(RWX)" : "") + " " + kb + "KB");
+            }
+            if (isRwx) rwx++;
+          }
+          addr = next;
+        }
+        // threads whose entry point is inside one of those unbacked executable regions = injected thread
+        IntPtr snap = CreateToolhelp32Snapshot(0x4, 0);
+        if (snap != IntPtr.Zero && snap != new IntPtr(-1)) {
+          try {
+            THREADENTRY32 te = new THREADENTRY32(); te.dwSize = (uint)Marshal.SizeOf(typeof(THREADENTRY32));
+            bool ok = Thread32First(snap, ref te);
+            while (ok) {
+              if (te.th32OwnerProcessID == (uint)pid) {
+                totThreads++;
+                IntPtr th = OpenThread(0x0040, false, (int)te.th32ThreadID);   // THREAD_QUERY_INFORMATION
+                if (th != IntPtr.Zero) {
+                  try {
+                    IntPtr start;
+                    if (NtQueryInformationThread(th, 9, out start, IntPtr.Size, IntPtr.Zero) == 0 && start != IntPtr.Zero) {
+                      MBI64 ms;
+                      if (VirtualQueryEx(h, start, out ms, new IntPtr(mbiSize)) != IntPtr.Zero && ms.State == 0x1000 && (ms.Protect & 0xF0) != 0) {
+                        fn.Length = 0;
+                        bool backed = GetMappedFileNameW(h, new IntPtr((long)ms.BaseAddress), fn, 260) != 0;
+                        if (ms.Type == 0x20000 || !backed) injThreads++;
+                      }
+                    }
+                  } finally { CloseHandle(th); }
+                }
+              }
+              ok = Thread32Next(snap, ref te);
+            }
+          } finally { CloseHandle(snap); }
+        }
+      } catch { return null; } finally { CloseHandle(h); }
+      return privExec + "|" + privExecKb + "|" + rwx + "|" + biggestKb + "|" + injThreads + "|" + totThreads + "|" + string.Join(", ", sample.ToArray());
     }
 
     // ---------------- minidump module list (FiveM crash dumps) ----------------
@@ -1865,6 +1945,7 @@ Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
 #  3. PROCESSES
 # ============================================================================
 $ProcById = @{}
+$MemSuspectPids = @{}   # pid -> short reason; the only processes the memory scan opens (besides game handles)
 Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
     $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {
             $ep = [string]$_.ExecutablePath
@@ -1888,24 +1969,30 @@ Invoke-Section 'Procese active (cheat-uri, tool-uri, programe redenumite)' {
         $kwMeta = $null; if (-not $kw -and "$path" -notmatch $RxMsOwned) { $kwMeta = Find-Keyword $meta }
         if ($kw) {
             Add-Finding $kw.Severity 'Proces' "Proces activ: $name" "Potrivire '$($kw.Word)' ($($kw.Kind))." $path
+            $MemSuspectPids[$p.ProcessId] = "nume de cheat ('$($kw.Word)')"
         } elseif ($kwMeta) {
             Add-Finding 'HIGH' 'Proces' "Program redenumit: $name" "Metadatele fisierului indica '$($kwMeta.Word)' ($($kwMeta.Kind)) dar procesul are alt nume." "$path | $meta"
+            $MemSuspectPids[$p.ProcessId] = 'program redenumit (metadate de cheat)'
         }
         if ($path -and $path -match '^[A-Za-z]:\\' -and -not (Test-Path -LiteralPath $path)) {
             Add-Finding HIGH 'Proces' "Proces care ruleaza dintr-un fisier STERS: $name" 'Executabilul a fost sters de pe disc in timp ce programul ruleaza (tehnica de ascundere a loaderelor).' $path
+            $MemSuspectPids[$p.ProcessId] = 'ruleaza dintr-un fisier sters'
         }
         $imp = Test-Impersonation $path
         if ($imp -and $imp.Basis -eq 'semnatura' -and $imp.App -ne 'Windows') {
             Add-Finding $(if ($imp.MetaOk) { 'MEDIUM' } else { 'HIGH' }) 'Proces' "Program deghizat activ: $name nu este $($imp.App)" "Procesul poarta numele lui $($imp.App), dar fisierul NU este semnat de producatorul lui ($($imp.Got)). Loaderele de cheat-uri sunt redenumite asa ca sa para programe legitime." $path
+            $MemSuspectPids[$p.ProcessId] = "deghizat in $($imp.App)"
         }
         if ($sysNames -contains $name.ToLowerInvariant() -and $path -and $path -notmatch '(?i)^[a-z]:\\windows\\') {
             Add-Finding HIGH 'Proces' "Proces care imita un proces Windows: $name" 'Ruleaza din afara folderului Windows.' $path
+            $MemSuspectPids[$p.ProcessId] = 'imita un proces Windows'
         }
         if (-not $kw -and -not $kwMeta -and $path -and (Test-UserWritablePath $path)) {
             $sig = Get-Signer $path
             if ($sig.Status -ne 'Valid' -and (Test-LegitHash $path)) { $HashStats.legit++ }
             elseif ($sig.Status -ne 'Valid') {
                 Add-Finding LOW 'Proces' "Proces nesemnat din folder de user: $name" "Semnatura: $($sig.Status). De verificat manual." $path
+                $MemSuspectPids[$p.ProcessId] = 'nesemnat, din folder de user'
             }
         }
     }
@@ -2000,6 +2087,7 @@ Invoke-Section 'Programe cu acces la memoria FiveM (cheat-uri externe)' {
         if ((Test-TrustedSigner $sig) -and -not $isScript) { [void]$trustedOwners.Add("$oname ($($sig.Signer))"); continue }
         $sev = if (-not $opath -or $sig.Status -ne 'Valid' -or $isScript -or ($acc -band 0x20) -or (Find-Keyword "$oname $opath")) { 'HIGH' } else { 'MEDIUM' }
         Add-Finding $sev 'Extern' "Program cu acces la memoria FiveM: $oname (PID $owner)" ("Tine un handle deschis catre joc cu drepturi: {0}. Asa functioneaza un cheat extern (ESP/aimbot citit direct din memorie). Semnatura: {1} {2}" -f ($rights -join ', '), $sig.Status, $sig.Signer) ("{0} | access=0x{1:X}" -f $opath, $acc)
+        $MemSuspectPids[$owner] = "tine handle catre memoria jocului ($oname)"
     }
     if ($trustedOwners.Count -gt 0) {
         Add-Finding INFO 'Extern' 'Aplicatii semnate cu handle catre FiveM' 'Normal pentru antivirus, Discord, Steam, NVIDIA, overlay-uri.' (($trustedOwners | Sort-Object) -join "`n")
@@ -2067,6 +2155,43 @@ Invoke-Section 'DLL-uri injectate (FiveM, NVIDIA, Medal, OBS, Discord, Steam)' {
             }
         }
     }
+}
+
+# ============================================================================
+#  5b. INJECTED CODE IN MEMORY (metadata only, never a dump, never the game)
+#  A fileless / manual-mapped cheat has no DLL on disk: it lives as anonymous
+#  executable memory inside another process. This reads only the SHAPE of memory
+#  (how many executable regions have no file behind them, how many are RWX, and
+#  threads that start inside such memory) - never the bytes. Almost every normal
+#  app (browsers, Discord, Spotify, .NET) has some RWX/JIT memory, so this runs
+#  ONLY on processes already flagged suspicious for another reason, as corroboration.
+#  The FiveM/GTA process itself is never opened here (anti-cheat ban risk).
+# ============================================================================
+Invoke-Section 'Cod injectat in memorie (doar procese deja suspecte, fara dump)' {
+    $scanned = 0
+    $exclude = @{}; foreach ($g in $FiveMPids) { $exclude[[int]$g] = 1 }; $exclude[$PID] = 1
+    foreach ($pid0 in @($MemSuspectPids.Keys)) {
+        if ($exclude.ContainsKey([int]$pid0)) { continue }
+        $pp = $ProcById[[int]$pid0]
+        $pname = if ($pp) { $pp.Name } else { "PID $pid0" }
+        $reason = $MemSuspectPids[$pid0]
+        $r = $null; try { $r = [ReignPcCheck.Native]::ScanInjected([int]$pid0) } catch { }
+        if (-not $r) { $Notes.Add("Memoria procesului $pname nu a putut fi citita (proces protejat sau inchis)."); continue }
+        $scanned++
+        $f = $r.Split('|')
+        $privExec = [int]$f[0]; $privKb = [int]$f[1]; $rwx = [int]$f[2]; $bigKb = [int]$f[3]; $injThr = [int]$f[4]; $totThr = [int]$f[5]; $smp = $f[6]
+        if ($privExec -eq 0 -and $rwx -eq 0 -and $injThr -eq 0) { continue }
+        $ppath = if ($pp) { $pp.ExecutablePath } else { '' }
+        $holdsGame = $reason -match 'handle catre memoria jocului'
+        # injected thread in unbacked memory is the strongest signal; a handle to the game + injected code is a near-certain external cheat
+        $sev = if ($injThr -gt 0 -or $holdsGame) { 'HIGH' } else { 'MEDIUM' }
+        $what = @()
+        if ($injThr -gt 0) { $what += "$injThr thread-uri pornite din memorie fara fisier (cod injectat care ruleaza acum)" }
+        if ($privExec -gt 0) { $what += "$privExec regiuni executabile fara fisier pe disc ($privKb KB, cea mai mare $bigKb KB)" }
+        if ($rwx -gt 0) { $what += "$rwx regiuni scriabile+executabile (RWX)" }
+        Add-Finding $sev 'Injectie' "Cod in memorie fara fisier in $pname" ("Procesul e deja suspect ($reason), iar in memoria lui exista cod care nu vine din niciun fisier de pe disc: {0}. Asa arata un cheat manual-mapat (fara DLL pe disc). Nu s-a citit continutul memoriei, doar structura ei." -f ($what -join '; ')) ("$ppath | $totThr thread-uri total; exemple regiuni: $smp")
+    }
+    Add-Finding INFO 'Injectie' 'Cod injectat in memorie analizat' ("Scanate {0} procese deja suspecte (regiuni executabile fara fisier, RWX, thread-uri injectate - doar structura, fara continut). Jocul nu este scanat aici, ca sa nu existe risc de ban." -f $scanned)
 }
 
 # ============================================================================
@@ -4674,7 +4799,7 @@ right.appendChild(el("div",{cls:"label",text:"Note"}));
 var nl=el("ul",{cls:"notes"});arr(C.notes).forEach(function(n){nl.appendChild(el("li",{text:n}));});if(!arr(C.notes).length)nl.appendChild(el("li",{text:"Fara note."}));
 right.appendChild(nl);
 right.appendChild(el("div",{cls:"label",style:"margin-top:18px",text:"Confidentialitate"}));
-right.appendChild(el("p",{cls:"small",text:"Verificare locala, doar citire. Nu s-au colectat fisiere personale, istoric browser, parole, IP sau HWID. Pe internet a plecat doar acest raport, catre serverul staff (cu amprentele SHA1 ale programelor nesemnate); niciun fisier de pe PC. Din memoria serviciilor Windows s-au extras doar nume de programe si domenii din lista de cheat-uri. Numele userului si al PC-ului sunt mascate."}));
+right.appendChild(el("p",{cls:"small",text:"Verificare locala, doar citire. Nu s-au colectat fisiere personale, istoric browser, parole, IP sau HWID. Pe internet a plecat doar acest raport, catre serverul staff (cu amprentele SHA1 ale programelor nesemnate); niciun fisier de pe PC. Din memoria serviciilor Windows s-au extras doar nume de programe si domenii din lista de cheat-uri. La procesele deja suspecte s-a verificat doar structura memoriei (cate regiuni de cod nu au fisier in spate), nu si continutul ei; jocul nu a fost deschis pentru asta. Numele userului si al PC-ului sunt mascate."}));
 right.appendChild(el("p",{cls:"small mono",style:"word-break:break-all",text:"Amprenta script (SHA256): "+(M.scriptHash||"necunoscut")}));
 right.appendChild(el("p",{cls:"small",text:"Sistem: "+M.os+" \u00b7 Administrator: "+(M.admin?"da":"nu")+" \u00b7 FiveM pornit: "+(M.fivemRunning?"da":"nu")}));
 cols.appendChild(el("div",null,[mt]));cols.appendChild(right);s7.appendChild(cols);
