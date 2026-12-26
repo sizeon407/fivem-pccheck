@@ -1152,6 +1152,16 @@ function Find-Keyword([string]$Text) {
 # Cheat loaders are often renamed to AnyDesk.exe, Discord.exe, nvcontainer.exe ... A real copy
 # carries its vendor's signature; for deleted files the Amcache metadata (company/product) is used.
 $AmcacheMeta = @{}   # lower-case path -> Amcache text (name, original name, publisher, product)
+$FreshReinstall = $false   # set true when Windows was (re)installed inside the lookback window
+$InstallDate = $null
+# True when Windows recorded a real publisher/product for this exact file in Amcache. Unsigned cheat
+# loaders almost never carry one, so this separates a genuine (if unsigned-at-scan) installer from a loader.
+function Test-RegisteredPublisher([string]$p) {
+    if (-not $p) { return $false }
+    $am = $script:AmcacheMeta[$p.ToLowerInvariant()]
+    if (-not $am) { return $false }
+    return [bool](($am -replace '(?i)\S+\.(exe|dll)', '').Trim())
+}
 $KnownApps = @(
     @{ Rx = '^anydesk$'; App = 'AnyDesk'; Vendor = 'AnyDesk Software|philandro' }
     @{ Rx = '^teamviewer(_service|_desktop)?$'; App = 'TeamViewer'; Vendor = 'TeamViewer (GmbH|Germany)' }
@@ -1304,7 +1314,7 @@ $FiveMSessions = New-Object System.Collections.Generic.List[object]
 $FiveMGameStarts = New-Object System.Collections.Generic.List[datetime]   # GTAProcess starts (Prefetch)
 $FiveMLogStarts = @()
 # Programs that legitimately run and then delete themselves, and developer tool folders
-$InstallerNames = '(?i)(setup|install|updat|uninst|redist|runtime|vc_?redist|app_package|dotnet|driver|bootstrap|squirrel)'
+$InstallerNames = '(?i)(setup|install|updat|uninst|redist|runtime|vc_?redist|app_package|dotnet|driver|bootstrap|squirrel|isbew|setupdrv)'
 $DevToolPaths = '(?i)\\(node_modules|\.cargo|\.rustup|go\\bin|\.bun|\.deno|\.npm|pnpm|\.turbo|scoop\\apps|ffmpeg[^\\]*|puppeteer|ms-playwright|chrome-win64|chrome-headless-shell-win64)\\'
 
 function Get-SessionRelation($Times) {
@@ -1673,7 +1683,9 @@ Invoke-Section 'Integritate sistem (boot, Defender, Prefetch, test-signing)' {
         Add-Finding MEDIUM 'Anti-forensic' 'PC repornit chiar inainte de verificare' ("Uptime {0:N0} minute. Un restart sterge urmele din memorie ale cheat-urilor." -f $up.TotalMinutes) '' $os.LastBootUpTime
     }
     if (((Get-Date) - $os.InstallDate).TotalDays -lt $LookbackDays) {
-        Add-Finding MEDIUM 'Anti-forensic' 'Windows reinstalat recent' 'Instalarea Windows este mai noua decat perioada verificata; urmele vechi nu mai exista.' '' $os.InstallDate
+        $script:FreshReinstall = $true
+        $script:InstallDate = $os.InstallDate
+        Add-Finding MEDIUM 'Anti-forensic' 'Windows reinstalat recent' ('Instalarea Windows este mai noua decat perioada verificata ({0:yyyy-MM-dd HH:mm}); urmele vechi nu mai exista. Acesta e un singur fapt: jurnalul USN nou, Prefetch-ul si logurile care incep recent sunt consecinta lui, nu semne separate. De intrebat jucatorul de ce a reinstalat chiar inainte de check.' -f $os.InstallDate) '' $os.InstallDate
     }
 
     $opts = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
@@ -1887,7 +1899,11 @@ Invoke-Section 'Event logs (loguri sterse, drivere instalate, Defender)' {
         try {
             $first = Get-WinEvent -LogName $log -MaxEvents 1 -Oldest -ErrorAction Stop
             if ($first -and $BootTime -and $first.TimeCreated -gt $Since -and $first.TimeCreated -gt $BootTime.AddMinutes(5)) {
-                Add-Finding MEDIUM 'Anti-forensic' "Logul $log incepe foarte recent" 'Cel mai vechi eveniment este mai nou decat pornirea PC-ului: log golit sau limitat artificial.' '' $first.TimeCreated
+                if ($script:FreshReinstall) {
+                    Add-Finding INFO 'Anti-forensic' "Logul $log incepe de la reinstalare" 'Cel mai vechi eveniment e de dupa instalarea Windows: normal pe un sistem reinstalat recent (vezi "Windows reinstalat recent").' '' $first.TimeCreated
+                } else {
+                    Add-Finding MEDIUM 'Anti-forensic' "Logul $log incepe foarte recent" 'Cel mai vechi eveniment este mai nou decat pornirea PC-ului: log golit sau limitat artificial.' '' $first.TimeCreated
+                }
             }
         } catch { }
     }
@@ -2517,7 +2533,11 @@ Invoke-Section 'Prefetch (executii, fisiere incarcate, prefetch golit)' {
     $oldest = ($files | Sort-Object LastWriteTime | Select-Object -First 1).LastWriteTime
     if ($files.Count -lt 40) { Add-Finding MEDIUM 'Anti-forensic' "Prefetch foarte mic ($($files.Count) fisiere)" 'Un sistem folosit normal are sute de intrari. Posibil golit.' '' $oldest }
     if ($BootTime -and ((Get-Date) - $oldest).TotalDays -lt 1 -and ((Get-Date) - $BootTime).TotalDays -lt 30) {
-        Add-Finding MEDIUM 'Anti-forensic' 'Prefetch incepe de azi' 'Cea mai veche intrare are sub 24h: probabil golit recent.' '' $oldest
+        if ($script:FreshReinstall) {
+            Add-Finding INFO 'Anti-forensic' 'Prefetch incepe de la reinstalare' 'Cea mai veche intrare e de dupa instalarea Windows: normal pe un sistem reinstalat recent (vezi "Windows reinstalat recent").' '' $oldest
+        } else {
+            Add-Finding MEDIUM 'Anti-forensic' 'Prefetch incepe de azi' 'Cea mai veche intrare are sub 24h: probabil golit recent.' '' $oldest
+        }
     }
     $parsed = 0
     foreach ($f in $files) {
@@ -2561,6 +2581,10 @@ Invoke-Section 'Prefetch (executii, fisiere incarcate, prefetch golit)' {
                 $lp = Convert-DevicePath $lf
                 if ($lp -match '(?i)\\(WINDOWS|PROGRAM FILES|PROGRAM FILES \(X86\)|PROGRAMDATA\\NVIDIA|FIVEM\.APP|GRAND THEFT AUTO V|GTAV|STEAMAPPS|EPIC GAMES|ROCKSTAR GAMES)\\') { continue }
                 if ($GtaDir -and $lp.StartsWith($GtaDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                # FiveM's built-in CEF/Chromium browser (FiveM_ChromeBrowser) unpacks the Widevine DRM
+                # module and other Chromium components into a CHROMIUM_CHROME_UNPACKER temp folder.
+                # This is normal browser behavior, not an injected cheat DLL.
+                if ($lp -match '(?i)\\CHROMIUM_CHROME_UNPACKER') { continue }
                 $exists = Test-Path -LiteralPath $lp
                 if ($exists -and (Test-TrustedSigner (Get-Signer $lp))) { continue }   # Discord/Medal/RTSS hooks etc.
                 $sev = if ($lp -match '(?i)\\USERS\\[^\\]+\\(DOWNLOADS|DESKTOP|DOCUMENTS|APPDATA\\LOCAL\\TEMP)\\' -or -not $exists) { 'HIGH' } else { 'MEDIUM' }
@@ -2722,7 +2746,14 @@ if (-not $SkipUsn) {
                 $created = [DateTime]::FromFileTime([long]$info.JournalId)
                 if ($created -gt $Since -and $created -lt (Get-Date).AddMinutes(5)) {
                     $sev = if ($BootTime -and $created -gt $BootTime.AddMinutes(10)) { 'HIGH' } else { 'MEDIUM' }
-                    Add-Finding $sev 'Anti-forensic' "Jurnal USN recreat recent pe $($d.DeviceID)" 'Jurnalul de modificari NTFS a fost creat in perioada verificata: de obicei inseamna ca a fost sters manual pentru a ascunde stergerea fisierelor.' '' $created
+                    $usnWhy = 'Jurnalul de modificari NTFS a fost creat in perioada verificata: de obicei inseamna ca a fost sters manual pentru a ascunde stergerea fisierelor.'
+                    # On a freshly reinstalled system the journal is naturally new, and the driver/update
+                    # churn right after setup can recreate it: ambiguous, so cap the alarm at MEDIUM.
+                    if ($script:FreshReinstall) {
+                        if ($sev -eq 'HIGH') { $sev = 'MEDIUM' }
+                        $usnWhy += ' Windows a fost reinstalat recent (vezi "Windows reinstalat recent"), ceea ce poate explica si acest jurnal nou.'
+                    }
+                    Add-Finding $sev 'Anti-forensic' "Jurnal USN recreat recent pe $($d.DeviceID)" $usnWhy '' $created
                 }
             } catch { }
             $del = [ReignPcCheck.Native]::ReadDeletes($letter, $SinceFt, [string[]]$ExecExt, 20000)
@@ -3084,6 +3115,16 @@ Invoke-Section 'Programe pornite din cmd / PowerShell si ca administrator' {
     foreach ($s in $ShellLaunched) {
         $k = $s.Path.ToLowerInvariant()
         if ($seenSh.ContainsKey($k) -or $k -match $ownRx -or $k -match $DevToolPaths) { continue }
+        # Byproducts of ANY PowerShell session (incl. this very check running): skip so the tool
+        # does not report itself. __PSScriptPolicyTest*.ps1 = PowerShell's execution-policy probe;
+        # %TEMP%\<rand>\<rand>.dll (folder name == dll base name) = Add-Type / .NET CodeDom temp assembly.
+        $shLeaf = Split-Path $s.Path -Leaf
+        if ($shLeaf -match '(?i)^__psscriptpolicytest') { continue }
+        if ($s.Path -match '(?i)\\Temp\\' -and $shLeaf -match '(?i)\.dll$') {
+            $shBase = [IO.Path]::GetFileNameWithoutExtension($shLeaf)
+            $shPar = Split-Path (Split-Path $s.Path -Parent) -Leaf
+            if ($shPar -eq $shBase -and $shBase -match '^[A-Za-z0-9]{6,12}$') { continue }
+        }
         $seenSh[$k] = $s; $st.shell++
         Add-ExecTrace $s.Path "Prefetch $($s.Host -replace '\.exe$', '')" $null
     }
@@ -3143,7 +3184,7 @@ Invoke-Section 'Programe pornite din cmd / PowerShell si ca administrator' {
                     # admin console: what ran from user folders in the next 30 minutes
                     $st.adminShell++
                     $after = @($ExecTraces.Values | Where-Object { $_.Name -notmatch $shellRx -and (($_.Path -and (Test-UserWritablePath $_.Path) -and $_.Path -notmatch $DevToolPaths) -or $_.OffVolume) -and $_.Name -notmatch $InstallerNames -and @($_.Times | Where-Object { ($_ - $tm).TotalSeconds -ge 0 -and ($_ - $tm).TotalMinutes -le 30 }).Count })
-                    $after = @($after | Where-Object { -not $_.Path -or -not (Test-Path -LiteralPath $_.Path) -or (Get-Signer $_.Path).Status -ne 'Valid' -or $seenSh.ContainsKey($_.Path.ToLowerInvariant()) })
+                    $after = @($after | Where-Object { (-not $_.Path -or -not (Test-Path -LiteralPath $_.Path) -or (Get-Signer $_.Path).Status -ne 'Valid' -or $seenSh.ContainsKey($_.Path.ToLowerInvariant())) -and -not (Test-RegisteredPublisher $_.Path) })
                     $rel = Get-SessionRelation (@($tm) + @($after | ForEach-Object { $_.Times }))
                     if ($after.Count -eq 0 -and -not $rel) { continue }
                     $gone = @($after | Where-Object { -not $_.Path -or -not (Test-Path -LiteralPath $_.Path) })
@@ -3152,7 +3193,8 @@ Invoke-Section 'Programe pornite din cmd / PowerShell si ca administrator' {
                     Add-Finding $sev 'Executie' "$($tr.Name) deschis ca administrator" ("Promptul UAC (consent.exe) a rulat la {0:yyyy-MM-dd HH:mm:ss}, odata cu {1}: consola a primit drepturi de administrator. {2}{3}" -f $c, $tr.Name, $(if ($after.Count) { "In urmatoarele 30 de minute au rulat din folderele userului $($after.Count) programe nesemnate sau sterse." } else { 'Nu s-a gasit ce a rulat din ea.' }), $(if ($rel) { " $($rel.Text)." } else { '' })) $(if ($list.Count) { $list -join "`n" } else { "$($tr.Path)" }) $tm
                     $nRep++
                 } else {
-                    if ($tr.Name -match $InstallerNames) { break }
+                    # installer by name, or a file Windows recorded a real publisher for = a genuine installer
+                    if ($tr.Name -match $InstallerNames -or (Test-RegisteredPublisher $tr.Path)) { break }
                     $exists = $tr.Path -and (Test-Path -LiteralPath $tr.Path)
                     $sg = if ($exists) { Get-Signer $tr.Path } else { $null }
                     if ($sg -and $sg.Status -eq 'Valid') { break }
@@ -3505,11 +3547,11 @@ Invoke-Section 'Corelare urme de executie (toate sursele)' {
                 # An installer / updater deleted after use, not run around a FiveM session: everyday behaviour
                 # The NAME is not enough (a loader can be called setup.exe): Windows must also have recorded
                 # a publisher/product for that file in Amcache, as real installers carry one.
-                if (-not $rel -and $t.Name -match $InstallerNames) {
+                if (-not $rel -and ($t.Name -match $InstallerNames -or (Test-RegisteredPublisher $t.Path))) {
                     $am = $AmcacheMeta[$t.Path.ToLowerInvariant()]
                     $amPub = if ($am) { ($am -replace '(?i)\S+\.(exe|dll)', '').Trim() } else { '' }
                     if ($amPub) { $sev = 'LOW'; $state += "; installer cu editor inregistrat de Windows ($amPub)" }
-                    else { $state += '; nume de installer, dar fara editor/producator inregistrat: nu se poate confirma ca era un installer real' }
+                    elseif ($t.Name -match $InstallerNames) { $state += '; nume de installer, dar fara editor/producator inregistrat: nu se poate confirma ca era un installer real' }
                 }
                 $title = "Rulat apoi sters: $($t.Name)"
                 if ($rel) {
@@ -3951,6 +3993,7 @@ Invoke-Section 'Hardware (DMA / spoofere de input)' {
             $iid = [string]$_.Properties[0].Value
             if ($iid -like 'PCI\*' -and -not $newPci.ContainsKey($iid)) { $newPci[$iid] = $_.TimeCreated }
         }
+        $reinstPci = New-Object System.Collections.Generic.List[string]
         foreach ($iid in $newPci.Keys) {
             # event 400 also fires on driver UPDATES: keep only devices whose first install is in the period
             $fi = (Get-DevDates $iid)['FirstInstallDate']
@@ -3961,7 +4004,13 @@ Invoke-Section 'Hardware (DMA / spoofere de input)' {
             $nm = if ($dev -and $dev.FriendlyName) { $dev.FriendlyName } else { '(necunoscut)' }
             $stateTxt = if ($dev -and $dev.Present) { 'montat si acum' } else { 'NU mai e in PC' }
             $sev = if ($ven -match "^($fpgaVen)$") { 'HIGH' } elseif ($ven -notmatch "^($knownVen)$") { 'MEDIUM' } else { 'INFO' }
+            # On a fresh reinstall EVERY device is "first configured" at setup. Collapse the known-vendor
+            # (INFO) ones into one line so they do not bury the report; keep MEDIUM/HIGH (real DMA signals).
+            if ($script:FreshReinstall -and $sev -eq 'INFO') { $reinstPci.Add($nm); continue }
             Add-Finding $sev 'Hardware' "Dispozitiv PCIe configurat prima data recent: $nm" ("Windows l-a configurat pe {0:yyyy-MM-dd HH:mm} ({1}). O placa noua in PC in ultimele zile; impreuna cu alte semne DMA merita verificata fizic." -f $newPci[$iid], $stateTxt) "$vd ($stateTxt)" $newPci[$iid]
+        }
+        if ($reinstPci.Count -gt 0) {
+            Add-Finding INFO 'Hardware' "$($reinstPci.Count) dispozitive PCIe configurate la reinstalarea Windows" 'Toate au producator cunoscut si au fost configurate odata cu reinstalarea recenta (vezi "Windows reinstalat recent"): zgomot normal de reinstalare, nu semne DMA.' (($reinstPci | Select-Object -First 30) -join ', ')
         }
     } catch { }
 
@@ -4086,6 +4135,9 @@ try {
     # 2. Deleted shortly before the check (USN time in the detail)
     foreach ($x in @($Findings | Where-Object { $_.Category -eq 'Executie' })) {
         if ($x.Detail -notmatch 'STERGERE confirmata in jurnalul NTFS la (\d{4}-\d\d-\d\d \d\d:\d\d)') { continue }
+        # A real installer/updater with a Windows-registered publisher deletes its own temp setup.exe
+        # routinely; a deletion that lands near the check is not a "cleanup for PC check".
+        if ($x.Detail -match 'installer cu editor inregistrat de Windows') { continue }
         $del = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm', $null)
         $mins = ($CheckStart - $del).TotalMinutes
         if ($mins -ge -1 -and $mins -le 120) {
@@ -4139,6 +4191,18 @@ try {
         # Count what really differs: N distinct paths = "locatii"; the same path seen again = repeats
         $suffix = if ($evs.Count -gt 1) { "[$($evs.Count) locatii]" } else { "[de $($items.Count) ori]" }
         $Findings.Add([pscustomobject]@{ Severity = $items[0].Severity; Category = $items[0].Category; Title = "$($items[0].Title -replace '\s*\(\d+\)(?=\.[A-Za-z0-9]{2,4}$)', '') $suffix"; Detail = $items[0].Detail; Evidence = $evs -join ' || '; When = $lastS })
+    }
+    # 3e. Fresh reinstall: dozens of real installers/updaters run and self-delete while the machine is
+    # being set up. Each is only LOW and carries a Windows-registered publisher, but together they pin
+    # the Executie category at its cap. Collapse those verified ones into a single INFO summary.
+    if ($script:FreshReinstall) {
+        $inst = @($Findings | Where-Object { $_.Category -eq 'Executie' -and $_.Severity -eq 'LOW' -and $_.Title -match '(?i)Rulat apoi sters' -and $_.Detail -match 'installer cu editor inregistrat de Windows' })
+        if ($inst.Count -ge 3) {
+            foreach ($x in $inst) { [void]$Findings.Remove($x) }
+            $names = @($inst | ForEach-Object { ($_.Title -replace '(?i)^Rulat apoi sters:\s*', '') } | Sort-Object -Unique)
+            $lastI = ($inst | Where-Object { $_.When } | Sort-Object When -Descending | Select-Object -First 1).When
+            $Findings.Add([pscustomobject]@{ Severity = 'INFO'; Category = 'Executie'; Title = "$($inst.Count) installere/update-uri rulate si auto-sterse la reinstalare"; Detail = 'Programe cu editor inregistrat de Windows (drivere, redistribuabile, update-uri) rulate si sterse singure in timpul instalarii recente a sistemului (vezi "Windows reinstalat recent"): comportament normal de installer, nu curatare de urme.'; Evidence = ($names | Select-Object -First 30) -join ', '; When = $lastI })
+        }
     }
 } catch { $Notes.Add("Post-procesarea constatarilor a esuat: $($_.Exception.Message)") }
 # ============================================================================
