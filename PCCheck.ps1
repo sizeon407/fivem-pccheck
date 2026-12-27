@@ -1464,7 +1464,7 @@ function Convert-DevicePath([string]$Path) {
 #  outside a staff-led check, and an old or pre-made report cannot be passed off as this one.
 # ============================================================================
 $StaffPublicKey = 'RUNTMSAAAACM+qagmXyJ77Co9YnHLjwMkEP5bTlXOTg0WdN4RIEHcPb6J/p0eBHJb27awX12DnwOZymaorUHC1BKjLs8BwqE'
-# Keys made on the staff web page (ballasclub.ro/pccheck) are signed with a separate site key
+# Keys made on the staff web page (pccheck.ballasclub.ro/pccheck) are signed with a separate site key
 $SitePublicKey = 'RUNTMSAAAADRpEW7vk3wQn+gfrP+QB98x38A6MyvNnnkjAjMifjeE+EuLUYnVte/4Mymvy1jXikE5Y2jeyRpSAT8Ck9jcm2J'
 # Keys cancelled by staff before they expire (8-hex key ID, as printed by New-SessionKey.ps1)
 $RevokedKeyIds = @('E2E5F03E')
@@ -1586,7 +1586,7 @@ Write-Host ''
 
 # Automatic delivery to staff (relay on the staff server: accepts only this signed session key,
 # once; forwards to the owner on Discord). Failure never stops the check: the report stays local.
-$RelayUrl = 'https://ballasclub.ro/pccheck'
+$RelayUrl = 'https://pccheck.ballasclub.ro/pccheck'
 function Send-ToStaff([string]$What, [byte[]]$Body, [string]$Type, [int]$Timeout) {
     if ($NoUpload -or -not $Key) { return 'oprit' }
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
